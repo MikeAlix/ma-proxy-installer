@@ -1,0 +1,633 @@
+# MA Proxy Installer для Debian 13
+
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+![Debian 13](https://img.shields.io/badge/Debian-13%20trixie-A81D33?logo=debian&logoColor=white)
+[![MA Proxy](https://img.shields.io/badge/MA%20Proxy-client%20project-2F7BFF)](https://github.com/MikeAlix/MA-Proxy)
+
+`ma-proxy-installer.sh` устанавливает proxy-протоколы, выпускает TLS-сертификаты,
+генерирует клиентские файлы и может публиковать HTTPS-подписку.
+
+Серверная часть проекта **MA Proxy**, развивается отдельно от клиентского
+приложения [MikeAlix/MA-Proxy](https://github.com/MikeAlix/MA-Proxy).
+
+Скрипт **не меняет SSH-порты, sudo-пользователей, root-логин и fail2ban**.
+Настройка ОС, firewall и SSH-hardening в этот проект не входят — здесь только
+proxy-протоколы, клиентские файлы и HTTPS-подписка.
+
+## Содержание
+
+- [Что устанавливает ma-proxy-installer.sh](#что-устанавливает-ma-proxy-installersh)
+- [Требования](#требования)
+- [Быстрый старт](#быстрый-старт)
+- [Ключевые опции](#ключевые-опции)
+- [Сайт-заглушка](#сайт-заглушка)
+- [Клиентские файлы](#клиентские-файлы)
+- [HTTPS-подписка](#https-подписка)
+- [Перенос на другой сервер](#перенос-на-другой-сервер-смена-ip--блокировка)
+- [Схема route-02 → route-01](#схема-route-02--route-01-умная-маршрутизация)
+- [Безопасность](#безопасность)
+- [Проверка](#проверка)
+- [Файлы](#файлы)
+
+## Что устанавливает `ma-proxy-installer.sh`
+
+| Протокол | Порт | Домен | Компонент |
+|---|---|---|---|
+| SSH-туннель | TCP 22 / текущий порт `sshd` | не нужен | `sshd`, `AllowTcpForwarding` |
+| Mieru / mita | TCP 8444 | не нужен | mita (deb из GitHub) |
+| Hysteria2 | UDP 9443 | опционально | hysteria; без домена — self-signed |
+| VLESS + REALITY + Vision | TCP 8446 | не нужен | Xray-core; SNI-маскировка под внешний TLS-сайт, без своего сертификата |
+| Trojan TLS | TCP 8447 | нужен | Xray-core |
+| VLESS + TLS + Vision | TCP 8445 | нужен | Xray-core |
+| VLESS + TLS + XHTTP | TCP 8448 | нужен | Xray-core |
+| AnyTLS | TCP 8449 | нужен | sing-box |
+| NaiveProxy | TCP 8450 | нужен | Caddy + forwardproxy (naive) |
+| VLESS + TLS + WebSocket | TCP 8451 | нужен | Xray-core |
+| VLESS + TLS + gRPC | TCP 8452 | нужен | Xray-core |
+
+При наличии домена также устанавливаются `nginx` на TCP 80 для HTTP-01,
+`certbot` с автообновлением, маскировочная страница `/var/www/decoy`,
+`qrencode`. Firewall (nftables) и открытие портов настраиваются отдельно на
+хосте/в сети провайдера. HTTPS-подписка включается флагами
+`--subscription` / `--subscription-only`.
+
+SSH-туннель доступен как протокол: скрипт проверяет `sshd`,
+включает `AllowTcpForwarding`, но не меняет SSH-порты и не отключает root.
+
+## Требования
+
+- Debian 13, systemd, IPv4, root.
+- 1–2 vCPU, 1–2 ГБ ОЗУ, 100+ Мбит/с.
+- Для TLS-протоколов: домен с A-записью на IP сервера (DNS only, без
+  Cloudflare-прокси) и **открытый TCP 80** у провайдера и хоста на время
+  получения сертификата.
+- Для Hysteria2: открытый UDP 9443 (порт по умолчанию изменён с 443; можно
+  переопределить `HY2_PORT`).
+  Для уже установленного стека со старым `HY2_PORT=443` перенос выполняется так:
+  `HY2_PORT=9443 sudo bash ma-proxy-installer.sh --force --protocols hysteria2`
+  (после этого откройте `9443/udp` в firewall и обновите подписку).
+- Для REALITY: исходящий TCP 443 до сайта-маскировки (по умолчанию
+  `www.microsoft.com`, меняется `--reality-sni <host>`) и открытый порт
+  `REALITY_PORT` (по умолчанию 8446); собственный домен и сертификат не нужны.
+- Порт 80 не должен быть занят другим веб-сервером; его можно задать через
+  `NGINX_HTTP_PORT`.
+
+## Быстрый старт
+
+```bash
+chmod +x ma-proxy-installer.sh
+sudo bash ma-proxy-installer.sh
+```
+
+Скрипт спросит домен, покажет меню протоколов и установит выбранные. SSH
+добавляется в набор.
+
+Неинтерактивные примеры:
+
+```bash
+# Только протоколы без собственного домена (SSH + Mieru + Hysteria2 + REALITY)
+sudo bash ma-proxy-installer.sh --no-domain --protocols mieru,hysteria2
+
+# REALITY (можно вместе с доменными протоколами)
+sudo bash ma-proxy-installer.sh --domain proxy.example.com --protocols all --yes
+# другой сайт-маскировка:
+sudo bash ma-proxy-installer.sh --no-domain --protocols reality --yes --reality-sni www.apple.com
+
+# Всё, что доступно с доменом (спросит подтверждение; --yes — для автоматизации)
+sudo bash ma-proxy-installer.sh --domain proxy.example.com --email me@example.com --protocols all --yes
+
+# Всё, что доступно, плюс HTTPS-подписка
+sudo bash ma-proxy-installer.sh --domain proxy.example.com --email me@example.com \
+  --protocols all --yes --subscription
+
+# Статус
+sudo bash ma-proxy-installer.sh --list
+
+# Проверка генерации без установки (нужны уже установленные jq, curl, openssl)
+sudo bash ma-proxy-installer.sh --dry-run --domain example.com --protocols all --yes
+```
+
+## Ключевые опции
+
+| Опция | Назначение |
+|---|---|
+| `--domain <domain>` | Домен; включает TLS-протоколы и Let's Encrypt |
+| `--email <email>` | Email для Let's Encrypt (можно не указывать) |
+| `--public-ip <ip>` | Явно задать внешний IPv4 |
+| `--no-domain` | Без домена: SSH, Mieru, Hysteria2 (self-signed), REALITY |
+| `--protocols <list>` | `ssh,mieru,hysteria2,reality,trojan,vision,xhttp,anytls,naive,ws,grpc`, `all` (спросит подтверждение), `domainless` |
+| `--reality-sni <host>` | Домен-маскировка для REALITY (dest = `<host>:443`, он же SNI); по умолчанию `www.microsoft.com` |
+| `--decoy-site <dir>` | Свой статический сайт-заглушка (каталог с `index.html`); копируется в `/etc/ma-proxy-installer/decoy-site` и раздаётся nginx на 80/tcp |
+| `--decoy-title <text>` | Заголовок сгенерированной заглушки (по умолчанию — домен) |
+| `--decoy-description <text>` | Описание сгенерированной заглушки |
+| `--name <протокол>=<имя>` | Название узла (фрагмент `#` в ссылках/подписке), например `--name vision="Мой сервер"`; можно повторять. `--name <имя>` без `=` — одно имя всем протоколам |
+| `--force` | Перенастроить выбранные установленные протоколы |
+| `--dry-run` | Сгенерировать конфиги в уникальном `/tmp/proxy-dryrun.XXXXXX` без установки пакетов и сервисов |
+| `--list`, `--status` | Показать статус и выйти |
+| `--skip-dns-check` | Не проверять DNS домена |
+| `--subscription` | Опубликовать/обновить HTTPS-подписку после установки |
+| `--subscription-port <n>` | TCP-порт HTTPS-подписки (по умолчанию 443) |
+| `--rotate-subscription-token` | Выпустить новый токен подписки; старый URL перестанет работать |
+| `--subscription-only` | Только опубликовать/обновить подписку, не меняя протоколы |
+| `--check`, `--doctor` | Проверить установленные протоколы: сервисы, порты, конфиги, TLS, DNS, подписку, клиентские файлы; ничего не меняет, код возврата 1 при ошибках |
+| `--repair` | Восстановить конфиги/сервисы/клиентские файлы/подписку из `state.env` и прогнать `--check` |
+| `--migrate` | Восстановление после переноса контейнера/смены IP: пересчитать `PUBLIC_IP`, проверить DNS, переустановить конфиги, обновить клиентские файлы и подписку, проверить стек |
+| `--mieru-update`, `--refresh` | Быстро перегенерировать клиентские файлы и переопубликовать подписку с текущим внешним IP, без переустановки сервисов |
+| `-y`, `--yes` | Отвечать «да» на подтверждения |
+
+Порты протоколов переопределяются переменными окружения: `HY2_PORT`,
+`MIERU_PORT`, `VISION_PORT`, `TROJAN_PORT`, `XHTTP_TLS_PORT`,
+`ANYTLS_PORT`, `NAIVE_PORT`, `WS_PORT`, `GRPC_PORT`, `REALITY_PORT`, `NGINX_HTTP_PORT`.
+
+Отображаемые имена узлов (фрагмент после `#` в ссылках: `proxy-trojan`,
+`proxy-vision-tls`, `proxy-hy2` и т.д.) задаются опцией `--name`:
+
+```bash
+sudo bash ma-proxy-installer.sh --domain proxy.example.com --protocols all --yes \
+  --name vision="Мой сервер" --name trojan="Мой Trojan" --name hysteria2="Мой HY2"
+```
+
+Имя сохраняется в `state.env` (`NODE_NAME_<протокол>`) и применяется при
+следующей генерации клиентских файлов и подписки (фрагмент URL-кодируется).
+Без `--name` остаются прежние имена по умолчанию. Чтобы переименовать уже
+установленный стек, достаточно обычного повторного запуска
+(например, `--protocols all --yes`): ссылки/подписка перегенерируются, файлы
+`proxy-keys.txt`, `subscription.*` и опубликованная подписка обновляются.
+`--name <имя>` без `=` ставит одно имя сразу всем протоколам.
+Для REALITY имя по умолчанию — `proxy-reality`.
+
+При интерактивном запуске (TTY, без `--yes`) после выбора протоколов установщик
+сам спросит название для каждого выбранного протокола (вопрос вида
+`Название узла для «Trojan TLS» [proxy-trojan]`); Enter — оставить текущее или
+имя по умолчанию. Для протоколов, которым имя уже задано через `--name`, вопрос
+не задаётся; при `--yes` или без TTY имена берутся из `state.env`/умолчаний.
+
+### Firewall
+
+Скрипт **не настраивает firewall и не открывает порты** — ни на хосте, ни внутри
+контейнера. На Debian 13 используйте `nftables` (или другой внешний firewall):
+нужно разрешить входящие на `80/tcp` для Let's Encrypt, `443/tcp` для подписки,
+`9443/udp` для Hysteria2, `8444–8452/tcp` для протоколов (REALITY на 8446
+входит в этот диапазон), SSH-порт, а также порт подписки, если он изменён.
+Для контейнеров LXD/Incus проброс портов и правила nftables делаются на хосте.
+
+## Повторный запуск
+
+`ma-proxy-installer.sh` хранит состояние в `/etc/ma-proxy-installer/state.env`:
+домен, сертификаты, секреты, установленные протоколы и эффективные порты.
+
+- Установленные протоколы определяются автоматически и пропускаются.
+- Можно добавлять новые протоколы.
+- Клиентские файлы и подписка перегенерируются.
+- `--force` перенастраивает выбранные протоколы.
+- `--protocols all` запрашивает подтверждение; для автоматизации нужен `--yes`.
+- Смена порта уже установленного протокола требует явной перенастройки:
+  `MIERU_PORT=9444 bash ma-proxy-installer.sh --force --protocols mieru`.
+  Без `--force` установщик остановится до изменения state, чтобы не разойтись
+  с живым конфигом.
+
+## Порты и устойчивость
+
+Смена портов почти не влияет на устойчивость: DPI смотрит на протокол,
+TLS-отпечаток и поведение. Для веб-подобного входа можно перенести один
+TLS-протокол на `443/tcp` (`XHTTP_TLS_PORT=443` или `NAIVE_PORT=443`), но
+занимать его может только один сервис. Если на 443/tcp опубликована подписка,
+для proxy-протокола нужен другой порт.
+
+Порты проверяются на диапазон и конфликты между SSH, nginx и TCP-протоколами.
+После установки они сохраняются в `state.env`. При `--force` конфиги
+сервисов заменяются с резервной копией; при неудачном запуске/проверке
+предыдущая конфигурация восстанавливается.
+
+## Сайт-заглушка
+
+На `80/tcp` nginx отдаёт страницу-заглушку из `/var/www/decoy`. Раньше это
+был одинаковый шаблон «Notes» для всех установок; теперь по умолчанию
+генерируется нейтральная страница с заголовком и описанием, привязанными к
+домену (`<title>proxy.example.com</title>` и т.п.).
+
+Кастомизация встроена в установщик:
+
+```bash
+# Свой статический сайт (обязателен index.html; можно CSS/картинки и т.д.)
+sudo bash ma-proxy-installer.sh --repair --decoy-site /root/my-site
+
+# Или текст для сгенерированной страницы
+sudo bash ma-proxy-installer.sh --repair \
+  --decoy-title "Example Studio" \
+  --decoy-description "Independent engineering studio."
+```
+
+- `--decoy-site <dir>` копирует каталог в `/etc/ma-proxy-installer/decoy-site`
+  (чтобы сайт пережил повторный запуск/перенос контейнера) и раздаёт его через
+  nginx. `--decoy-title`/`--decoy-description` сохраняются в `state.env`.
+- При резервном копировании состояния с собственным сайтом включите в архив
+  каталог `/etc/ma-proxy-installer/decoy-site`.
+- Заглушка отдаётся только по HTTP на `80/tcp`; TLS-протоколы работают на своих
+  портах. Для сильной маскировки лучше дать реальный контент своего сайта, а не
+  стандартную сгенерированную страницу.
+
+## Let's Encrypt и порт 80
+
+Для HTTP-01 нужен внешний доступ к TCP 80 (правило должно быть открыто в
+firewall хоста/провайдера). Установщик:
+
+- проверяет, что nginx слушает порт 80 и отдаёт ACME-файл;
+- при ошибке certbot выводит диагностику.
+
+Если сертификат не выпустился:
+
+```bash
+# на сервере
+sudo ss -lntp | grep ':80 '
+sudo systemctl status nginx --no-pager
+nginx -t
+curl -I http://127.0.0.1/ -H 'Host: proxy.example.com'
+```
+
+Типовые причины:
+
+- TCP 80 закрыт в firewall/security group провайдера;
+- nginx не слушает 80 или порт занят другим сервисом;
+- DNS домена не указывает на IP сервера;
+- домен проксируется через Cloudflare;
+- каталог ACME недоступен nginx по правам (установщик выставляет
+  `/var/www/letsencrypt` и родительский `/var/www` в `755`).
+
+После исправления повторите запуск с тем же доменом — certbot повторит
+выпуск, существующие ключи протоколов сохранятся.
+
+## Клиентские файлы
+
+`ma-proxy-installer.sh` создаёт `/root/ma-proxy-client` (0700) и файлы внутри с 0600:
+
+- `proxy-keys.txt` — все ссылки и заметки;
+- `<домен>.txt` — все ссылки без SSH простым списком (например,
+  `route-02.example.com.txt`);
+- `<домен>.b64` — тот же список в base64 (например,
+  `route-02.example.com.b64`);
+- `subscription.txt`/`subscription.b64` — совместимые копии тех же списков
+  для старых инструкций;
+- `subscription-url.txt` — секретный URL опубликованной подписки;
+- `README.txt` — список файлов;
+- `*-qr.png` — QR-коды;
+- `xray-client-*.json`, `sing-box-client-anytls.json`,
+  `sing-box-client-naive.json`, `naive-client.json`,
+  `hysteria-client.yaml`, `mieru-client-config.json`;
+- `vless-reality.txt` и `xray-client-reality.json` — VLESS+REALITY+Vision
+  (SOCKS5 `127.0.0.1:10821`) при установленном `reality`;
+- `ssh-tunnel.txt` — команда SSH-туннеля через `ssh -D` для найденного
+  пользователя и портов `sshd`.
+
+Ссылки и конфиги содержат секреты. Не публикуйте их и не копируйте каталог
+`/root/ma-proxy-client` в `/var/www`.
+
+## HTTPS-подписка
+
+`ma-proxy-installer.sh` при каждом запуске пересобирает
+`/root/ma-proxy-client/<домен>.txt` и `<домен>.b64` (и совместимые копии
+`subscription.txt`/`subscription.b64`) — это один список ссылок без SSH.
+Имя файла подписки равно домену, чтобы не путать профили разных серверов.
+При добавлении протоколов файл обновляется.
+
+Опубликовать подписку можно встроенными командами:
+
+```bash
+# Установка и публикация за один запуск
+sudo bash ma-proxy-installer.sh --domain proxy.example.com --protocols all --yes --subscription
+
+# Только опубликовать/обновить уже установленный стек
+sudo bash ma-proxy-installer.sh --subscription-only
+
+# Другой HTTPS-порт подписки
+sudo bash ma-proxy-installer.sh --subscription-only --subscription-port 8443
+
+# Сменить токен (старый URL перестанет работать)
+sudo bash ma-proxy-installer.sh --subscription-only --rotate-subscription-token
+```
+
+Установщик:
+
+- поднимает HTTPS-эндпоинт на `443/tcp` (или на `--subscription-port`);
+- кладёт файлы `/var/www/subscription/<домен>.txt` и `<домен>.b64`
+  (например, `route-02.example.com.txt`), а также совместимые копии
+  `proxy.txt`/`proxy.b64` для старых URL;
+- выставляет `/var/www/subscription` права `0750 root:www-data`, файлы —
+  `0640 root:www-data`, конфиг nginx с токеном — `0600 root:root`;
+- проверяет, что сертификат соответствует домену;
+- проверяет отдачу `<домен>.b64` по HTTPS и сравнивает с исходным файлом;
+- при ошибке nginx/проверки/сохранения состояния восстанавливает предыдущий
+  конфиг подписки;
+- сохраняет URL в `/root/ma-proxy-client/subscription-url.txt`.
+
+Формат URL:
+
+```text
+https://<domain>/s/<token>/<domain>.b64
+https://<domain>/s/<token>/<domain>.txt
+
+# пример для route-02.example.com:
+https://route-02.example.com/s/<token>/route-02.example.com.b64
+https://route-02.example.com/s/<token>/route-02.example.com.txt
+```
+
+Старые адреса `.../s/<token>/proxy.b64` и `.../s/<token>/proxy.txt` оставлены
+псевдонимами на те же файлы, чтобы уже настроенные профили в Karing/Hiddify
+не отвалились после обновления скрипта. В выводе и
+`/root/ma-proxy-client/subscription-url.txt` используются новые доменные URL.
+
+Токен и порт сохраняются между запусками. При смене домена установщик
+перевыпускает сертификат и переключает сайт подписки на новый домен;
+`--subscription-only` проверяет текущий домен из `state.env`.
+
+`443/tcp` обычно свободен: Hysteria2 занимает `9443/udp`. Порт подписки не
+может совпадать с SSH, nginx или TCP-портом протокола. Если провайдер закрывает
+443/tcp, откройте его или используйте `--subscription-port 8443`.
+
+### Hiddify / Karing / v2rayN
+
+- **Hiddify:** добавьте профиль из URL (Add profile → URL / Import from URL),
+  вставьте `.../<domain>.b64`.
+- **Karing:** добавьте профиль по URL и при необходимости включите
+  автообновление.
+- **v2rayN / Happ / NekoBox:** также поддерживают base64-подписку. Если клиент
+  не понимает отдельный протокол (например, Mieru/Naive), остальные узлы
+  импортируются; недостающий можно добавить отдельной ссылкой.
+
+При обновлении подписки клиент получает новые/изменённые узлы; неизменившиеся
+ключи продолжают работать.
+
+Важно:
+
+- URL подписки — секрет: кто угодно с ним получит все ключи. Не публикуйте URL.
+- Сменить токен:
+  `sudo bash ma-proxy-installer.sh --subscription-only --rotate-subscription-token`.
+- Ротация токена не меняет ключи протоколов. Для смены ключей нужно
+  перегенерировать секреты и переопубликовать подписку.
+- Если домен или 443 недоступен у оператора, подписка не обновится, но proxy
+  продолжит работать; можно обновлять файл `<домен>.txt`/`.b64` вручную
+  или перенести подписку на другой домен/порт.
+- После установки/добавления протоколов установщик сам обновляет webroot
+  подписки и переопубликовывает сайт, если подписка уже опубликована.
+- В ссылке Mieru (`mierus://...`) есть фрагмент `#proxy-mieru` — по нему клиенты
+  показывают имя узла вместо IP.
+
+## Перенос на другой сервер (смена IP / блокировка)
+
+Если IP сервера заблокирован или сервер недоступен, стек можно поднять на
+новом Debian 13 с тем же доменом. **Сам по себе домен состояние не переносит:**
+чистая установка сгенерирует новые UUID/пароли и новый токен подписки — старый
+URL `https://<domain>/s/<token>/<domain>.b64` на новом сервере вернёт 404, и
+«Обновить» в клиенте не сработает. Чтобы сохранить подписку и ключи, перенесите
+два файла состояния:
+
+- `/etc/ma-proxy-installer/state.env` — домен, email, UUID/пароли протоколов, порты;
+- `/etc/ma-proxy-installer/subscription.env` — домен, порт и токен подписки.
+
+Оба файла содержат секреты — храните бэкап в защищённом месте (не в публичном
+репозитории и не в открытом чате).
+
+### Вариант A: перенос LXD/Incus-контейнера целиком
+
+Если установка сделана внутри LXD/Incus-контейнера, переносится весь контейнер:
+вместе с `/etc/ma-proxy-installer`, `/etc/letsencrypt`, `/root/ma-proxy-client` и
+конфигами сервисов. Сертификат Let's Encrypt привязан к домену, а не к IP,
+поэтому перевыпускать его не нужно; токен подписки сохраняется, URL тот же.
+
+1. Остановите контейнер и перенесите его (`incus copy`/`lxc move` или
+   `incus export` → `incus import` на новом хосте; архитектура должна совпадать).
+2. На новом хосте настройте публичный IP и проброс портов **на хосте** (это не
+   хранится в контейнере): `80/tcp` (HTTP-01 для продления сертификата),
+   `443/tcp` (подписка), `9443/udp` (Hysteria2), `REALITY_PORT/tcp` (8446), при
+   необходимости `8444–8452/tcp`, SSH-порт. Firewall (nftables) и проброс портов
+   в контейнер настраиваются на хосте.
+3. Переключите A-запись домена на новый IP (TTL лучше снизить заранее) и
+   дождитесь обновления DNS. Для Hysteria2/REALITY и остальных протоколов
+   порты должны быть открыты у провайдера.
+4. Внутри контейнера выполните:
+
+   ```bash
+   sudo bash ma-proxy-installer.sh --migrate
+   ```
+
+   `--migrate`:
+
+   - пересчитает внешний `PUBLIC_IP` (и IPv6) по текущему окружению;
+   - проверит, что A-запись домена указывает на новый IP (если DNS ещё не
+     обновился — `--migrate --skip-dns-check`, затем `--check`);
+   - по `state.env` заново применит конфиги всех установленных протоколов с
+     теми же UUID/паролями/ключами REALITY (сервисы, конфиги Xray/sing-box/
+     Caddy/mita/hysteria, nginx и сертификат);
+   - перегенерирует `/root/ma-proxy-client` и переопубликует подписку по тому же
+     URL/токену;
+   - в конце запустит `--check` и вернёт ошибку, если какой-то протокол не
+     поднялся.
+
+5. Отдельно проверьте порт 80 снаружи (до контейнера) и продление:
+   `sudo certbot renew --dry-run`. Если 80 не проброшен, сертификат перестанет
+   продлеваться.
+
+Mieru при наличии домена теперь тоже доменный: в `mierus://` и в
+`mieru-client-config.json` (`domainName`) подставляется домен, поэтому после
+смены IP ссылка не устаревает. SSH-туннель (`ssh-tunnel.txt`) по-прежнему
+использует IP-литерал и в подписку не входит — после переезда он обновится
+автоматически при `--migrate` (или вручную из свежего `proxy-keys.txt`).
+
+### Вариант B: новый сервер без контейнера (только state)
+
+Если переносите не контейнер, а состояние на чистый сервер Debian 13:
+
+#### Порядок переезда
+
+1. Пока старый сервер доступен, сохраните состояние и снизьте TTL A-записи
+   домена (например, до 300 с):
+
+   ```bash
+   sudo tar czf /root/proxy-state.tgz -C /etc/ma-proxy-installer state.env subscription.env
+   # скачать /root/proxy-state.tgz к себе в защищённое место
+   ```
+
+2. На новом сервере (Debian 13) восстановите файлы состояния:
+
+   ```bash
+   sudo install -d -m 750 -o root -g root /etc/ma-proxy-installer
+   sudo tar xzf proxy-state.tgz -C /etc/ma-proxy-installer
+   sudo chown root:root /etc/ma-proxy-installer/state.env /etc/ma-proxy-installer/subscription.env
+   sudo chmod 600 /etc/ma-proxy-installer/state.env /etc/ma-proxy-installer/subscription.env
+   ```
+
+3. Переключите A-запись домена на новый IP (и AAAA, если у сервера есть IPv6).
+   У провайдера должны быть открыты TCP 80 (выпуск сертификата), TCP 443
+   (подписка), UDP 9443 (Hysteria2) и порты протоколов (`8444–8452` по умолчанию).
+
+4. Запустите установку — домен, email и секреты подхватятся из `state.env`,
+   Let's Encrypt выпустит новый сертификат, а перенесённый `subscription.env`
+   заставит автоматически переопубликовать подписку по тому же URL (отдельный
+   `--subscription` не нужен). Альтернатива — `--migrate` (сам установит
+   недостающие пакеты и восстановит конфиги из `state.env`):
+
+   ```bash
+   sudo bash ma-proxy-installer.sh --domain proxy.example.com --protocols all --yes
+   ```
+
+   Проверьте: `sudo bash ma-proxy-installer.sh --check`. Он проверит сервисы,
+   слушатели, конфиги, DNS, сертификат, nginx, HTTPS-подписку и клиентские файлы.
+
+5. В клиенте (Karing/Hiddify) нажмите «Обновить подписку» — для TLS-ссылок,
+   Hysteria2, Mieru и REALITY это не обязательно после смены DNS (они
+   доменные), но безопасно; SSH-туннель возьмите из нового `proxy-keys.txt`.
+
+Что **не** переносится: `/etc/ma-proxy-installer/tls/` и `/etc/letsencrypt/` —
+сертификат должен выпустить certbot на новом сервере (иначе не будет
+автопродления). `/root/ma-proxy-client` тоже не нужен — генерируется заново.
+`PUBLIC_IP` в `state.env` при запуске на новом сервере перезаписывается
+фактическим внешним IP.
+
+### Проверка и восстановление
+
+```bash
+# только диагностика, ничего не меняет; код возврата 1 при ошибках
+sudo bash ma-proxy-installer.sh --check
+
+# восстановить конфиги, сервисы, клиентские файлы и подписку из state.env
+sudo bash ma-proxy-installer.sh --repair
+
+# после переноса/смены IP: пересчитать IP, проверить DNS, восстановить и проверить
+sudo bash ma-proxy-installer.sh --migrate
+
+# быстро, без переустановки сервисов: обновить клиентские файлы и подписку
+sudo bash ma-proxy-installer.sh --mieru-update
+```
+
+`--check` проверяет: наличие `state.env`, текущий внешний IP и его совпадение
+со `state.env`, A-запись домена, активность сервисов, прослушивание портов,
+`xray run -test`, `sing-box check`, `caddy validate`, JSON конфига Mieru,
+срок действия сертификата, `certbot.timer`, `nginx -t` и локальную выдачу
+заглушки, HTTPS-подписку (сравнение отдаваемого файла с
+`<домен>.b64`), наличие клиентских файлов и упоминания старого IP.
+`--repair` и `--migrate` после восстановления запускают эту же проверку.
+`--mieru-update` (псевдоним `--refresh`) не перезапускает сервисы — полезен,
+если поменялся только IP, а сервисы уже работают.
+
+### Если `state.env` утерян
+
+Тогда новая установка создаст новые ключи и новый токен → старый URL вернёт 404.
+Клиентам придётся заменить URL подписки на новый (его покажет
+`subscription-only` / `subscription-url.txt`).
+
+Чтобы сохранить прежний URL без `state.env`, создайте на новом сервере
+`/etc/ma-proxy-installer/subscription.env` до запуска (токен виден в старом URL
+`…/s/<token>/<domain>.b64` или в старом `subscription-url.txt`):
+
+```text
+SUB_DOMAIN=proxy.example.com
+SUB_PORT=443
+SUB_TOKEN=<старый токен>
+```
+
+Тогда старый URL останется рабочим, а «Обновить» в клиенте получит новые
+ключи. Сами ключи протоколов при этом будут новыми — старые UUID/пароли
+действовать не будут.
+
+## Hysteria2 без домена
+
+Без домена Hysteria2 использует самоподписанный сертификат (CN/SAN
+`proxy.local`): в ссылке/конфиге `sni=proxy.local`, `insecure=1`/`true`. При
+появлении домена переведите Hysteria2 на Let's Encrypt:
+
+```bash
+sudo bash ma-proxy-installer.sh --domain proxy.example.com --force --protocols hysteria2
+```
+
+## Схема route-02 → route-01 (умная маршрутизация)
+
+Если клиенту нужен вход через «разрешённый» российский IP, а выходить в
+интернет — через route-01, можно поднять входной узел route-02 на отдельном
+VPS (Debian 13). Он принимает VLESS+TLS+Vision и маршрутизирует: российские
+домены/IP — напрямую (выход через IP route-02), всё остальное — VLESS-ом на
+route-01. Скрипт `route-02-setup.sh` поднимает базовый стек через
+`ma-proxy-installer.sh` (nginx/certbot/сертификат/xray) и дописывает в Xray
+outbound `to-route01` и правила routing.
+
+Требования: домен route-02 с A-записью на этот VPS; открытый `80/tcp` на время
+выпуска сертификата; открытый порт входа (по умолчанию `443/tcp`); `VLESS_UUID`
+и порт VLESS+Vision с route-01 (по умолчанию `8445`).
+
+```bash
+# на route-01
+sudo grep '^VLESS_UUID=' /etc/ma-proxy-installer/state.env
+# скопировать state.env route-01 на route-02 (в нём секреты!) и запустить:
+sudo bash route-02-setup.sh \
+  --domain route-02.example.com --email me@example.com \
+  --upstream-state /root/route-01-state.env
+
+# только переприменить outbound/routing, без запуска ma-proxy-installer:
+sudo bash route-02-setup.sh --domain route-02.example.com \
+  --upstream-uuid '<UUID route-01>' --apply-only
+```
+
+Что настраивается:
+
+- вход VLESS+TLS+Vision на `route-02:443` (сертификат Let's Encrypt);
+  клиентские файлы — `/root/ma-proxy-client/route-02-vless-vision.txt` и
+  `route-02-client.json` (SOCKS5 `127.0.0.1:10822`);
+- выходы Xray: `direct` (freedom) и `to-route01` (VLESS+TLS+Vision на
+  `--upstream-host:--upstream-port` с UUID route-01);
+- routing: `geosite:category-ru`, `geosite:located-in-ru`,
+  `regexp:\.(ru|su|xn--p1ai)$`, `geoip:in-ru`, `geoip:private` → `direct`;
+  остальное → `to-route01`.
+
+Замечания:
+
+- если Xray ругается на `geosite`/`geoip`, обновите geodata:
+  `bash <(curl -sL https://github.com/XTLS/Xray-install/raw/main/install-release.sh) update-geodata`;
+- для белого списка должен быть разрешён IP именно route-02; «чистый» IP сам по
+  себе при белом списке не помогает;
+- `route-02-setup.sh` рассчитан на Debian 13 и актуальный `ma-proxy-installer.sh`
+  (с пакетом `unzip` и ожиданием apt-lock); firewall (nftables) — на хосте.
+
+## Безопасность
+
+- Ссылки, QR, `/etc/ma-proxy-installer/state.env`, подписка и URL подписки —
+  секреты.
+- Каталог `/root/ma-proxy-client` должен оставаться `0700`, файлы — `0600`.
+- Не помещайте клиентские файлы в публичный веб-каталог.
+- Firewall (nftables) и проброс портов настраиваются отдельно; скрипт их не меняет.
+- Установленные из GitHub Xray/Hysteria/sing-box/Mieru/Caddy не входят в
+  `unattended-upgrades`; обновляйте их вручную.
+- `--dry-run` не устанавливает пакеты: для него нужны уже доступные `jq`,
+  `curl`, `openssl`.
+
+## Проверка
+
+- 18.12.2026 на чистом Debian 13 (x86_64) выполнена установка
+  `ma-proxy-installer.sh --domain route-01.example.com --protocols all --yes --subscription`:
+  Let's Encrypt, все доступные на тот момент 10 протоколов, systemd-сервисы и подписка.
+- Реальные клиентские подключения проверены для Trojan, Vision, XHTTP,
+  WebSocket, gRPC, AnyTLS, NaiveProxy и Hysteria2: клиент через SOCKS
+  обратился к `https://api.ipify.org` и получил IP сервера. Mieru проверена
+  по активному сервису и слушающему порту; SSH — вход и проброс, без полного
+  SOCKS-теста.
+- Подписка проверена с внешнего хоста (тогда использовался URL `proxy.b64`,
+  сейчас канонический — `<domain>.b64`): возвращает 200 и совпадает
+  с локальным файлом, неверный токен — 404, после ротации старый URL — 404,
+  новый — 200.
+- Проверено сохранение порта Mieru в state, отказ менять порт без `--force`,
+  перенастройка `MIERU_PORT=9444`, возврат на 8444 и обновление подписки.
+- `bash -n` для `ma-proxy-installer.sh` проходит.
+- 22.12.2026 локально проверены `--dry-run --protocols all` (11 протоколов,
+  включая `reality`) и `--no-domain --protocols reality`; конфиги Xray
+  проверены `xray run -test` (Xray 26.11.9), REALITY handshake проверен
+  локальным Xray-клиентом через SOCKS5.
+
+## Файлы
+
+- [`ma-proxy-installer.sh`](./ma-proxy-installer.sh) — установка proxy-протоколов,
+  клиентских файлов и подписки.
+- [`route-02-setup.sh`](./route-02-setup.sh) — входной узел route-02:
+  VLESS+TLS+Vision, сертификат, outbound на route-01 и routing RU → direct.
+- [`protocols-comparison.md`](./protocols-comparison.md) — сравнение протоколов.
+- [`LICENSE`](./LICENSE) — GNU GPL v3.0.
+- [`CHANGELOG.md`](./CHANGELOG.md) — история изменений.
+- [`SECURITY.md`](./SECURITY.md) — как приватно сообщить об уязвимости.
+- [`CONTRIBUTING.md`](./CONTRIBUTING.md) — правила участия и проверки.

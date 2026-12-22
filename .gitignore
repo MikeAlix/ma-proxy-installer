@@ -1,0 +1,24 @@
+# Generated client artifacts and local secrets
+/client/
+*.env
+*.key
+*.pem
+*.tgz
+*.tar.gz
+state.env
+subscription.env
+decoy-site/
+backups/
+
+# Logs and temporary files
+*.log
+*.tmp
+*.bak
+*.swp
+*~
+
+# Editors and operating systems
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
