@@ -541,49 +541,81 @@ sudo bash ma-proxy-installer.sh --domain proxy.example.com --force --protocols h
 
 ## Схема route-02 → route-01 (входной узел и маршрутизация)
 
-Если клиенту нужен вход через «разрешённый» российский IP, а выходить в
-интернет — через основной сервер route-01, используется отдельный установщик
-`ma-proxy-route-installer.sh`. Он живёт в отдельном контейнере/на отдельном
-хосте и **не настраивает систему, SSH и firewall**, не ставит лишние
-протоколы. Скрипт использует общие функции `ma-proxy-installer.sh`
-(файл должен лежать рядом с ним или быть задан `MA_PROXY_INSTALLER=/path`).
+`ma-proxy-route-installer.sh` — **автономный** установщик входного
+route-узла для Debian 13. Он не требует основного `ma-proxy-installer.sh` и
+**не настраивает систему, SSH и firewall**, не устанавливает лишние
+протоколы. В контейнере ставятся только зависимости, Xray с выбранными
+inbound-протоколами, nginx/сертификат (если нужны TLS или HTTPS-подписка) и
+генерируются клиентские файлы/подписка.
 
-Что делает route-установщик:
+Поддерживаемые входные протоколы (клиент → route-узел):
 
-- устанавливает только вход **VLESS+TLS+Vision** (сейчас это единственный
-  поддерживаемый вход route-узла);
-- при необходимости выпускает сертификат Let's Encrypt и поднимает nginx
-  (ACME/заглушка);
-- настраивает Xray: inbound `vless-tls-vision`, outbound `to-upstream`
-  (VLESS+TLS+Vision на основной сервер), `direct` и `block`;
+| Протокол | `--protocols` | Порт по умолчанию | Домен/сертификат |
+|---|---|---|---|
+| VLESS + TLS + Vision | `vision` | `443/tcp` | нужен |
+| VLESS + REALITY + Vision | `reality` | `8446/tcp` | не нужен (REALITY-маскировка) |
+| VLESS + TLS + XHTTP | `xhttp` | `8448/tcp` | нужен |
+| VLESS + TLS + WebSocket | `ws` | `8451/tcp` | нужен |
+| VLESS + TLS + gRPC | `grpc` | `8452/tcp` | нужен |
+
+`Trojan TLS` в route-установщик не входит. Upstream (route → зарубежный
+сервер) сейчас один: **VLESS + TLS + Vision** на основной сервер.
+Порты можно изменить через `VISION_PORT`, `REALITY_PORT`, `XHTTP_TLS_PORT`,
+`WS_PORT`, `GRPC_PORT`; `--listen-port` меняет порт Vision.
+
+Что настраивается:
+
+- Xray inbound-ы выбранных протоколов; для каждого генерируются ссылка,
+  QR-код и готовый клиентский JSON Xray в `/root/ma-proxy-route-client`
+  (SOCKS5-порты: Vision 10812, REALITY 10821, XHTTP 10813, WS 10819,
+  gRPC 10820);
+- Xray outbounds: `direct`, `to-upstream` (VLESS+TLS+Vision на основной
+  сервер) и `block`;
 - routing: `geosite:category-ru`, `geosite:located-in-ru`,
   `regexp:\.(ru|su|xn--p1ai)$`, `geoip:in-ru`, `geoip:private` → `direct`;
   остальное → `to-upstream`;
-- генерирует клиентские файлы и локальную подписку в
-  `/root/ma-proxy-route-client` (`proxy-keys.txt`, `vless-vision.txt`,
-  `xray-client-vision.json`, QR, `<домен>.txt/.b64`); по флагу
-  `--subscription` публикует HTTPS-подписку через nginx;
-- хранит состояние отдельно: `/etc/ma-proxy-route-installer/state.env`,
-  `route.env`, `subscription.env`.
+- при наличии домена/TLS — nginx + Let’s Encrypt (ACME на 80/tcp) и
+  страница-заглушка (`--decoy-site`, `--decoy-title`, `--decoy-description`);
+- локальная подписка `<домен>.txt` и `<домен>.b64` (при Reality-only без
+  домена — `proxy.txt` и `proxy.b64`); `--subscription` публикует её по HTTPS
+  через nginx, `--subscription-only` переопубликовывает существующую;
+- состояние хранится отдельно: `/etc/ma-proxy-route-installer/state.env`,
+  `route.env` (upstream), `subscription.env`, `tls/`, `decoy-site/`.
 
-Требования: домен route-02 с A-записью на этот VPS/контейнер; открытый
-`80/tcp` на время выпуска сертификата; открытый порт входа (по умолчанию
-`443/tcp`); параметры VLESS+TLS+Vision основного сервера: host, port
-(по умолчанию `8445`) и UUID. При использовании `--upstream-state` скрипт
-возьмёт из state основного сервера `DOMAIN`/`PUBLIC_IP`, `VISION_PORT`,
-`FINGERPRINT` и `VLESS_UUID`; явные флаги имеют приоритет.
+Требования:
+
+- для TLS-протоколов (`vision`, `xhttp`, `ws`, `grpc`) и HTTPS-подписки —
+  домен route-узла с A-записью на него, открытый `80/tcp` на время ACME;
+- для `reality` домен и сертификат не обязательны; если домен не задан,
+  TLS/nginx не устанавливаются, а локальная подписка получает имя `proxy.*`;
+- параметры upstream: `--upstream-host`, `--upstream-port` (по умолчанию
+  `8445`), `--upstream-uuid`; либо `--upstream-state <state.env>` основного
+  сервера — из него берутся `DOMAIN`/`PUBLIC_IP`, `VISION_PORT`,
+  `FINGERPRINT` и `VLESS_UUID` (явные флаги имеют приоритет);
+- firewall (nftables) и проброс портов в контейнер настраиваются на хосте;
+  открыть порты выбранных inbound-протоколов, `80/tcp` (ACME) и порт
+  подписки, если публикуется HTTPS.
 
 ```bash
-# на route-01: посмотреть UUID и скопировать state на route-02
+# на route-01: посмотреть UUID и при необходимости скопировать state на route-02
 sudo grep '^VLESS_UUID=' /etc/ma-proxy-installer/state.env
 sudo cp /etc/ma-proxy-installer/state.env /root/route-01-state.env  # содержит секреты
 
-# на route-02
+# на route-02: только Vision (как раньше)
 sudo bash ma-proxy-route-installer.sh \
   --domain route-02.example.com --email me@example.com \
   --upstream-state /root/route-01-state.env
 
-# только переприменить маршрутизацию и клиентские файлы
+# все входные протоколы; при необходимости домен можно не указывать для Reality-only
+sudo bash ma-proxy-route-installer.sh --protocols all \
+  --domain route-02.example.com --upstream-state /root/route-01-state.env
+
+# только REALITY (без сертификата/nginx)
+sudo bash ma-proxy-route-installer.sh --protocols reality --reality-sni www.microsoft.com \
+  --upstream-host route-01.example.com --upstream-port 8445 \
+  --upstream-uuid '<UUID основного сервера>'
+
+# переприменить маршрутизацию и клиентские файлы без переустановки TLS/Xray
 sudo bash ma-proxy-route-installer.sh --apply-only
 
 # опубликовать/обновить HTTPS-подписку
@@ -592,26 +624,21 @@ sudo bash ma-proxy-route-installer.sh --subscription
 sudo bash ma-proxy-route-installer.sh --subscription-only
 ```
 
-Если вход route-узла занимает `443/tcp`, новая подписка по умолчанию
-публикуется на `8443/tcp` (иначе был бы конфликт с inbound Vision); порт
-можно задать через `--subscription-port` и открыть в firewall хоста. Если
-перенести вход на другой порт (`--listen-port 8445`), подписку можно
-опубликовать на `443/tcp` через `--subscription-port 443`.
+Если вход route-узла занимает `443/tcp` (Vision по умолчанию), новая подписка
+публикуется на `8443/tcp`; порт можно задать через `--subscription-port`.
+Для Reality-only без Vision подписка может использовать `443/tcp`.
 
 Замечания:
 
 - route-установщик предполагает **отдельный контейнер/хост**: он использует
   `/usr/local/etc/xray/config.json` и собственные пути состояния; не запускайте
   его на одном хосте с основным `ma-proxy-installer.sh`.
-- после смены `upstream`-параметров/домена перезапустите установщик с
-  `--apply-only` (или обычным запуском); `route.env` сохраняет upstream между
-  запусками.
+- после смены upstream-параметров/состава протоколов запустите установщик с
+  `--apply-only` (или обычным запуском); `route.env` сохраняет upstream.
 - если Xray ругается на `geosite`/`geoip`, обновите geodata:
   `bash <(curl -sL https://github.com/XTLS/Xray-install/raw/main/install-release.sh) update-geodata`;
 - для белого списка должен быть разрешён IP именно route-02; «чистый» IP сам по
-  себе при белом списке не помогает;
-- firewall (nftables), проброс портов в контейнер и открытие `80/tcp`,
-  `443/tcp`, `8443/tcp` (если используется) находятся на хосте/у провайдера.
+  себе при белом списке не помогает.
 
 ## Безопасность
 
