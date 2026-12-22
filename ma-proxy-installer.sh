@@ -32,7 +32,7 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION="1.3.0"
+SCRIPT_VERSION="1.3.1"
 
 # ------------------------------ цвета / вывод --------------------------------
 if [[ -t 1 ]]; then
@@ -104,6 +104,7 @@ CADDY_UNIT="/etc/systemd/system/caddy-naive.service"
 SUB_WEBROOT="/var/www/subscription"
 NGINX_SUB_SITE="/etc/nginx/sites-available/ma-proxy-subscription"
 NGINX_SUB_LINK="/etc/nginx/sites-enabled/ma-proxy-subscription"
+TLS_HOOK_NAME="ma-proxy-tls"
 
 # ------------------------------ порты (можно переопределить в окружении) -----
 # Запоминаем явно переданные переменные окружения, чтобы load_state не затёр
@@ -1268,8 +1269,8 @@ setup_tls() {
   write_decoy_site
   write_cert_hook
   mkdir -p /etc/letsencrypt/renewal-hooks/deploy
-  cp -f "$CERT_HOOK" /etc/letsencrypt/renewal-hooks/deploy/ma-proxy-tls.sh
-  chmod 700 /etc/letsencrypt/renewal-hooks/deploy/ma-proxy-tls.sh
+  cp -f "$CERT_HOOK" "/etc/letsencrypt/renewal-hooks/deploy/${TLS_HOOK_NAME}.sh"
+  chmod 700 "/etc/letsencrypt/renewal-hooks/deploy/${TLS_HOOK_NAME}.sh"
   write_nginx_site
 
   rm -f /etc/nginx/sites-enabled/default
@@ -3808,4 +3809,6 @@ main() {
   print_summary
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

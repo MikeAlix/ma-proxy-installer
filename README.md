@@ -539,52 +539,79 @@ SUB_TOKEN=<старый токен>
 sudo bash ma-proxy-installer.sh --domain proxy.example.com --force --protocols hysteria2
 ```
 
-## Схема route-02 → route-01 (умная маршрутизация)
+## Схема route-02 → route-01 (входной узел и маршрутизация)
 
 Если клиенту нужен вход через «разрешённый» российский IP, а выходить в
-интернет — через route-01, можно поднять входной узел route-02 на отдельном
-VPS (Debian 13). Он принимает VLESS+TLS+Vision и маршрутизирует: российские
-домены/IP — напрямую (выход через IP route-02), всё остальное — VLESS-ом на
-route-01. Скрипт `route-02-setup.sh` поднимает базовый стек через
-`ma-proxy-installer.sh` (nginx/certbot/сертификат/xray) и дописывает в Xray
-outbound `to-route01` и правила routing.
+интернет — через основной сервер route-01, используется отдельный установщик
+`ma-proxy-route-installer.sh`. Он живёт в отдельном контейнере/на отдельном
+хосте и **не настраивает систему, SSH и firewall**, не ставит лишние
+протоколы. Скрипт использует общие функции `ma-proxy-installer.sh`
+(файл должен лежать рядом с ним или быть задан `MA_PROXY_INSTALLER=/path`).
 
-Требования: домен route-02 с A-записью на этот VPS; открытый `80/tcp` на время
-выпуска сертификата; открытый порт входа (по умолчанию `443/tcp`); `VLESS_UUID`
-и порт VLESS+Vision с route-01 (по умолчанию `8445`).
+Что делает route-установщик:
+
+- устанавливает только вход **VLESS+TLS+Vision** (сейчас это единственный
+  поддерживаемый вход route-узла);
+- при необходимости выпускает сертификат Let's Encrypt и поднимает nginx
+  (ACME/заглушка);
+- настраивает Xray: inbound `vless-tls-vision`, outbound `to-upstream`
+  (VLESS+TLS+Vision на основной сервер), `direct` и `block`;
+- routing: `geosite:category-ru`, `geosite:located-in-ru`,
+  `regexp:\.(ru|su|xn--p1ai)$`, `geoip:in-ru`, `geoip:private` → `direct`;
+  остальное → `to-upstream`;
+- генерирует клиентские файлы и локальную подписку в
+  `/root/ma-proxy-route-client` (`proxy-keys.txt`, `vless-vision.txt`,
+  `xray-client-vision.json`, QR, `<домен>.txt/.b64`); по флагу
+  `--subscription` публикует HTTPS-подписку через nginx;
+- хранит состояние отдельно: `/etc/ma-proxy-route-installer/state.env`,
+  `route.env`, `subscription.env`.
+
+Требования: домен route-02 с A-записью на этот VPS/контейнер; открытый
+`80/tcp` на время выпуска сертификата; открытый порт входа (по умолчанию
+`443/tcp`); параметры VLESS+TLS+Vision основного сервера: host, port
+(по умолчанию `8445`) и UUID. При использовании `--upstream-state` скрипт
+возьмёт из state основного сервера `DOMAIN`/`PUBLIC_IP`, `VISION_PORT`,
+`FINGERPRINT` и `VLESS_UUID`; явные флаги имеют приоритет.
 
 ```bash
-# на route-01
+# на route-01: посмотреть UUID и скопировать state на route-02
 sudo grep '^VLESS_UUID=' /etc/ma-proxy-installer/state.env
-# скопировать state.env route-01 на route-02 (в нём секреты!) и запустить:
-sudo bash route-02-setup.sh \
+sudo cp /etc/ma-proxy-installer/state.env /root/route-01-state.env  # содержит секреты
+
+# на route-02
+sudo bash ma-proxy-route-installer.sh \
   --domain route-02.example.com --email me@example.com \
   --upstream-state /root/route-01-state.env
 
-# только переприменить outbound/routing, без запуска ma-proxy-installer:
-sudo bash route-02-setup.sh --domain route-02.example.com \
-  --upstream-uuid '<UUID route-01>' --apply-only
+# только переприменить маршрутизацию и клиентские файлы
+sudo bash ma-proxy-route-installer.sh --apply-only
+
+# опубликовать/обновить HTTPS-подписку
+sudo bash ma-proxy-route-installer.sh --subscription
+# только переопубликовать уже созданную подписку
+sudo bash ma-proxy-route-installer.sh --subscription-only
 ```
 
-Что настраивается:
-
-- вход VLESS+TLS+Vision на `route-02:443` (сертификат Let's Encrypt);
-  клиентские файлы — `/root/ma-proxy-client/route-02-vless-vision.txt` и
-  `route-02-client.json` (SOCKS5 `127.0.0.1:10822`);
-- выходы Xray: `direct` (freedom) и `to-route01` (VLESS+TLS+Vision на
-  `--upstream-host:--upstream-port` с UUID route-01);
-- routing: `geosite:category-ru`, `geosite:located-in-ru`,
-  `regexp:\.(ru|su|xn--p1ai)$`, `geoip:in-ru`, `geoip:private` → `direct`;
-  остальное → `to-route01`.
+Если вход route-узла занимает `443/tcp`, новая подписка по умолчанию
+публикуется на `8443/tcp` (иначе был бы конфликт с inbound Vision); порт
+можно задать через `--subscription-port` и открыть в firewall хоста. Если
+перенести вход на другой порт (`--listen-port 8445`), подписку можно
+опубликовать на `443/tcp` через `--subscription-port 443`.
 
 Замечания:
 
+- route-установщик предполагает **отдельный контейнер/хост**: он использует
+  `/usr/local/etc/xray/config.json` и собственные пути состояния; не запускайте
+  его на одном хосте с основным `ma-proxy-installer.sh`.
+- после смены `upstream`-параметров/домена перезапустите установщик с
+  `--apply-only` (или обычным запуском); `route.env` сохраняет upstream между
+  запусками.
 - если Xray ругается на `geosite`/`geoip`, обновите geodata:
   `bash <(curl -sL https://github.com/XTLS/Xray-install/raw/main/install-release.sh) update-geodata`;
 - для белого списка должен быть разрешён IP именно route-02; «чистый» IP сам по
   себе при белом списке не помогает;
-- `route-02-setup.sh` рассчитан на Debian 13 и актуальный `ma-proxy-installer.sh`
-  (с пакетом `unzip` и ожиданием apt-lock); firewall (nftables) — на хосте.
+- firewall (nftables), проброс портов в контейнер и открытие `80/tcp`,
+  `443/tcp`, `8443/tcp` (если используется) находятся на хосте/у провайдера.
 
 ## Безопасность
 
@@ -624,8 +651,9 @@ sudo bash route-02-setup.sh --domain route-02.example.com \
 
 - [`ma-proxy-installer.sh`](./ma-proxy-installer.sh) — установка proxy-протоколов,
   клиентских файлов и подписки.
-- [`route-02-setup.sh`](./route-02-setup.sh) — входной узел route-02:
-  VLESS+TLS+Vision, сертификат, outbound на route-01 и routing RU → direct.
+- [`ma-proxy-route-installer.sh`](./ma-proxy-route-installer.sh) — входной
+  узел-маршрутизатор: VLESS+TLS+Vision, сертификат/nginx, outbound на
+  основной сервер, routing RU → direct, клиентские файлы и подписка.
 - [`protocols-comparison.md`](./protocols-comparison.md) — сравнение протоколов.
 - [`LICENSE`](./LICENSE) — GNU GPL v3.0.
 - [`CHANGELOG.md`](./CHANGELOG.md) — история изменений.

@@ -9,7 +9,7 @@ proxy-протоколы/режимы, если они не ломают сущ�
 
    ```bash
    bash -n ma-proxy-installer.sh
-   bash -n route-02-setup.sh
+   bash -n ma-proxy-route-installer.sh
    ```
 
 2. Для изменений установщика по возможности выполните безопасный dry-run:
