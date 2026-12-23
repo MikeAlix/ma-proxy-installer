@@ -27,7 +27,7 @@
 set -Eeuo pipefail
 umask 077
 
-ROUTE_VERSION="1.2.0"
+ROUTE_VERSION="1.4.0"
 
 # ------------------------------ вывод ----------------------------------------
 if [[ -t 1 ]]; then
@@ -89,6 +89,10 @@ SUB_PORT_ARG=""
 ROTATE_SUBSCRIPTION_TOKEN=0
 NO_REPUBLISH_SUB=0
 APPLY_ONLY=0
+NO_SSL=0
+SSL_EXPLICIT=0
+TLS_CERT_ARG=""
+TLS_KEY_ARG=""
 IPV6_MODE="${IPV6_MODE:-auto}"
 PUBLIC_IPV6=""
 IPV6_AVAILABLE=0
@@ -222,6 +226,62 @@ upstream_proto_label() {
     grpc) echo "VLESS+TLS+gRPC" ;;
     *) echo "$1" ;;
   esac
+}
+
+route_ask() {
+  local prompt="$1" def="${2:-}" var="$3" reply=""
+  if [[ -n "$def" ]]; then
+    read -r -p "${prompt} [${def}]: " reply || true
+    reply="${reply:-$def}"
+  else
+    read -r -p "${prompt}: " reply || true
+  fi
+  printf -v "$var" '%s' "$reply"
+}
+
+route_ask_required() {
+  local prompt="$1" def="${2:-}" var="$3"
+  while :; do
+    route_ask "$prompt" "$def" "$var"
+    if [[ -n "${!var:-}" ]]; then return 0; fi
+    warn "Значение обязательно."
+    def=""
+  done
+}
+
+route_ask_yes_no() {
+  local prompt="$1" def="$2" var="$3" reply=""
+  while :; do
+    read -r -p "${prompt} [$([[ "$def" == "y" ]] && echo "Y/n" || echo "y/N")]: " reply || true
+    reply="${reply:-$def}"
+    case "${reply,,}" in
+      y|yes|д|да) printf -v "$var" 'y'; return 0 ;;
+      n|no|н|нет) printf -v "$var" 'n'; return 0 ;;
+      *) warn "Ответьте y или n" ;;
+    esac
+  done
+}
+
+route_prepare_external_tls() {
+  local target_cert="${TLS_DIR}/fullchain.pem"
+  local target_key="${TLS_DIR}/privkey.pem"
+  local src_cert="${TLS_CERT_ARG:-$target_cert}"
+  local src_key="${TLS_KEY_ARG:-$target_key}"
+  [[ -s "$src_cert" ]] || die "SSL-установка отключена, но не найден сертификат: ${src_cert}. Положите fullchain.pem/privkey.pem в ${TLS_DIR} или укажите --tls-cert/--tls-key."
+  [[ -s "$src_key" ]] || die "SSL-установка отключена, но не найден ключ: ${src_key}. Положите fullchain.pem/privkey.pem в ${TLS_DIR} или укажите --tls-cert/--tls-key."
+  ensure_tls_group
+  install -d -m 750 -o root -g ma-proxy-tls "$TLS_DIR" || die "Не удалось создать ${TLS_DIR}"
+  if [[ "$src_cert" != "$target_cert" ]]; then
+    install -m 640 -o root -g ma-proxy-tls "$src_cert" "$target_cert" || die "Не удалось скопировать сертификат в ${target_cert}"
+  fi
+  if [[ "$src_key" != "$target_key" ]]; then
+    install -m 640 -o root -g ma-proxy-tls "$src_key" "$target_key" || die "Не удалось скопировать ключ в ${target_key}"
+  fi
+  chown root:ma-proxy-tls "$target_cert" "$target_key" 2>/dev/null || true
+  chmod 640 "$target_cert" "$target_key" 2>/dev/null || true
+  CERT_MODE="external"
+  TLS_READY=1
+  ok "SSL: используются внешние сертификаты из proxy-контейнера (${src_cert})"
 }
 
 proto_node_name() {
@@ -1162,7 +1222,7 @@ load_state() {
   if [[ -n "${REALITY_SNI_ARG:-}" ]]; then REALITY_SNI="$REALITY_SNI_ARG"; fi
   if [[ -n "${DECOY_TITLE_ARG:-}" ]]; then DECOY_TITLE="$DECOY_TITLE_ARG"; fi
   if [[ -n "${DECOY_DESCRIPTION_ARG:-}" ]]; then DECOY_DESCRIPTION="$DECOY_DESCRIPTION_ARG"; fi
-  if [[ "$CERT_MODE" == "letsencrypt" ]]; then TLS_READY=1; else TLS_READY=0; fi
+  if [[ "$CERT_MODE" == "letsencrypt" || "$CERT_MODE" == "external" ]]; then TLS_READY=1; else TLS_READY=0; fi
   if [[ -n "${NAME_OVERRIDES[*]:-}" ]]; then
     for np in "${!NAME_OVERRIDES[@]}"; do
       printf -v "NODE_NAME_${np}" '%s' "${NAME_OVERRIDES[$np]}"
@@ -1342,6 +1402,13 @@ ma-proxy-route-installer.sh — автономный установщик вхо
   --upstream-xhttp-mode <m> mode XHTTP (auto/packet-up/stream-up; по умолчанию auto)
   --upstream-service-name <s> serviceName для upstream grpc
   --upstream-host-header <h> Host/HTTP-заголовок для xhttp/ws (по умолчанию = SNI)
+  --no-ssl                  Не устанавливать nginx/certbot и не выпускать SSL
+                            в этом контейнере: использовать сертификат из
+                            proxy-контейнера (--tls-cert/--tls-key или файлы
+                            в /etc/ma-proxy-route-installer/tls/)
+  --ssl                     Устанавливать SSL/nginx/certbot локально (по умолчанию)
+  --tls-cert <file>         fullchain сертификат из proxy-контейнера (для --no-ssl)
+  --tls-key <file>          privkey сертификат из proxy-контейнера (для --no-ssl)
   --apply-only              Не устанавливать/не менять TLS и Xray: только
                             переприменить маршрутизацию и клиентские файлы
   --subscription            Опубликовать локальную подписку по HTTPS (nginx)
@@ -1413,6 +1480,12 @@ parse_route_args() {
       --upstream-host-header) [[ $# -ge 2 ]] || die "--upstream-host-header требует значение"; UPSTREAM_HOST_HEADER_ARG="$2"; shift 2 ;;
       --upstream-host-header=*) UPSTREAM_HOST_HEADER_ARG="${1#*=}"; shift ;;
       --apply-only)        APPLY_ONLY=1; shift ;;
+      --no-ssl|--no-tls-install) NO_SSL=1; SSL_EXPLICIT=1; shift ;;
+      --ssl|--tls-install) NO_SSL=0; SSL_EXPLICIT=1; shift ;;
+      --tls-cert)          [[ $# -ge 2 ]] || die "--tls-cert требует значение"; TLS_CERT_ARG="$2"; shift 2 ;;
+      --tls-cert=*)        TLS_CERT_ARG="${1#*=}"; shift ;;
+      --tls-key)           [[ $# -ge 2 ]] || die "--tls-key требует значение"; TLS_KEY_ARG="$2"; shift 2 ;;
+      --tls-key=*)         TLS_KEY_ARG="${1#*=}"; shift ;;
       --subscription)      PUBLISH_SUBSCRIPTION=1; shift ;;
       --subscription-only) SUBSCRIPTION_ONLY=1; PUBLISH_SUBSCRIPTION=1; shift ;;
       --subscription-port) [[ $# -ge 2 ]] || die "--subscription-port требует значение"; SUB_PORT_ARG="$2"; shift 2 ;;
@@ -1538,6 +1611,19 @@ route_load_config() {
   load_state
   route_load_route_state
 
+  local interactive=0
+  if [[ -t 0 && -t 1 && "${ASSUME_YES:-0}" != "1" && "${APPLY_ONLY:-0}" != "1" ]]; then
+    interactive=1
+  fi
+  if [[ "$interactive" == "1" ]]; then
+    if [[ -z "$UPSTREAM_STATE_ARG" ]]; then
+      route_ask "Путь к state.env основного сервера (Enter — ввести параметры вручную)" "" UPSTREAM_STATE_ARG
+    fi
+    if [[ -z "$UPSTREAM_PROTOCOL_ARG" ]]; then
+      route_ask "Протокол upstream (vision, reality, xhttp, ws, grpc)" "$UPSTREAM_PROTOCOL" UPSTREAM_PROTOCOL_ARG
+    fi
+  fi
+
   local saved_proto="$UPSTREAM_PROTOCOL"
   local reset_flow=0 flow_explicit=0 ups_port="" ups_sni=""
   if [[ -n "$DOMAIN_ARG" ]]; then DOMAIN="$DOMAIN_ARG"; fi
@@ -1604,9 +1690,73 @@ route_load_config() {
     if [[ -z "$UPSTREAM_SERVICE_NAME_ARG" && -n "$UPS_GRPC_SERVICE" ]]; then UPSTREAM_SERVICE_NAME="$UPS_GRPC_SERVICE"; fi
   fi
 
+  if [[ "$interactive" == "1" ]]; then
+    local default_protocols="${INSTALLED:-vision}"
+    default_protocols="${default_protocols// /,}"
+    if [[ -z "$PROTOCOLS_ARG" ]]; then
+      route_ask "Входные протоколы (vision,reality,xhttp,ws,grpc или all)" "$default_protocols" PROTOCOLS_ARG
+    fi
+    if [[ -z "$DOMAIN" && -z "$DOMAIN_ARG" ]]; then
+      route_ask "Домен route-узла (Enter — без домена, только для REALITY)" "" DOMAIN
+    fi
+    if [[ -n "$DOMAIN" && -z "$EMAIL" ]]; then
+      route_ask "Email для Let's Encrypt (необязательно)" "" EMAIL
+    fi
+    if [[ -z "$UPSTREAM_HOST" ]]; then
+      route_ask_required "Upstream host — домен/IP основного сервера" "" UPSTREAM_HOST
+    fi
+    if [[ -z "$UPSTREAM_PORT" ]]; then
+      route_ask "Upstream порт" "$(upstream_default_port "$UPSTREAM_PROTOCOL")" UPSTREAM_PORT
+    fi
+    if [[ -z "$UPSTREAM_UUID" ]]; then
+      route_ask_required "VLESS_UUID основного сервера" "" UPSTREAM_UUID
+    fi
+    if [[ -z "$UPSTREAM_SNI" ]]; then
+      if [[ "$UPSTREAM_PROTOCOL" == "reality" ]]; then
+        route_ask "REALITY SNI (serverName)" "www.microsoft.com" UPSTREAM_SNI
+      else
+        route_ask "SNI/TLS serverName" "$UPSTREAM_HOST" UPSTREAM_SNI
+      fi
+    fi
+    case "$UPSTREAM_PROTOCOL" in
+      reality)
+        [[ -n "$UPSTREAM_PUBLIC_KEY" ]] || route_ask_required "REALITY public key (pbk)" "" UPSTREAM_PUBLIC_KEY
+        [[ -n "$UPSTREAM_SHORT_ID" ]] || route_ask_required "REALITY shortId (sid)" "" UPSTREAM_SHORT_ID
+        ;;
+      xhttp)
+        [[ -n "$UPSTREAM_PATH" ]] || route_ask_required "XHTTP path (например /abc123)" "/" UPSTREAM_PATH
+        [[ -n "$UPSTREAM_XHTTP_MODE" ]] || route_ask "XHTTP mode (auto/packet-up/stream-up)" "auto" UPSTREAM_XHTTP_MODE
+        ;;
+      ws)
+        [[ -n "$UPSTREAM_PATH" ]] || route_ask_required "WebSocket path (например /abc123)" "/" UPSTREAM_PATH
+        ;;
+      grpc)
+        [[ -n "$UPSTREAM_SERVICE_NAME" ]] || route_ask_required "gRPC serviceName" "" UPSTREAM_SERVICE_NAME
+        ;;
+    esac
+  fi
+
   select_route_protocols
   resolve_route_domain 1
   route_normalize_validate_ports
+
+  local need_tls_check=0 tp ssl_choice
+  for tp in "${ROUTE_SELECTED[@]}"; do
+    if [[ " ${ROUTE_TLS_PROTOCOLS[*]} " == *" ${tp} "* ]]; then need_tls_check=1; fi
+  done
+  if [[ "$PUBLISH_SUBSCRIPTION" == "1" || -f "$SUB_STATE" ]]; then need_tls_check=1; fi
+  if [[ "$interactive" == "1" && "$SSL_EXPLICIT" != "1" && "$need_tls_check" == "1" ]]; then
+    route_ask_yes_no "Устанавливать SSL (nginx/certbot) в этом контейнере? (n — SSL уже на прокси-контейнере)" "y" ssl_choice
+    if [[ "$ssl_choice" == "n" ]]; then NO_SSL=1; fi
+  fi
+  if [[ "$NO_SSL" == "1" && "$need_tls_check" == "1" && "$interactive" == "1" ]]; then
+    if [[ -z "$TLS_CERT_ARG" ]]; then
+      route_ask "Путь к fullchain сертификата из proxy-контейнера" "${TLS_DIR}/fullchain.pem" TLS_CERT_ARG
+    fi
+    if [[ -z "$TLS_KEY_ARG" ]]; then
+      route_ask "Путь к privkey сертификата из proxy-контейнера" "${TLS_DIR}/privkey.pem" TLS_KEY_ARG
+    fi
+  fi
 
   local need_tls=0
   if [[ -n "$DOMAIN" ]]; then
@@ -2232,6 +2382,12 @@ route_print_summary() {
 
 route_publish_if_needed() {
   local p port
+  if [[ "$NO_SSL" == "1" ]]; then
+    if [[ "$PUBLISH_SUBSCRIPTION" == "1" || -f "$SUB_STATE" ]]; then
+      warn "SSL/nginx в этом контейнере отключены (--no-ssl): HTTPS-подписка не публикуется. Обновите её на внешнем proxy-контейнере или уберите --subscription."
+    fi
+    return 0
+  fi
   if [[ -z "${SUB_PORT_ARG:-}" && ! -f "$SUB_STATE" ]]; then
     for p in "${ROUTE_SELECTED[@]}"; do
       port=$(route_proto_port "$p")
@@ -2248,6 +2404,7 @@ route_publish_if_needed() {
 }
 
 route_subscription_only() {
+  [[ "$NO_SSL" != "1" ]] || die "Публикация HTTPS-подписки отключена (--no-ssl): SSL/nginx находятся на внешнем proxy-контейнере."
   if [[ "$DRY_RUN" == "1" ]]; then
     apply_route_dry_run_paths
   fi
@@ -2368,9 +2525,6 @@ route_main() {
   if [[ "$need_tls" == "1" && -z "$DOMAIN" ]]; then
     die "Для выбранных протоколов/подписки нужен домен (--domain)"
   fi
-  if [[ "$need_tls" == "1" ]]; then
-    apply_decoy_site_source
-  fi
   install_base_packages
   local new_ip
   new_ip="$(get_public_ip || true)"
@@ -2385,8 +2539,14 @@ route_main() {
   ensure_tls_group
   ensure_route_secrets
   if [[ "$need_tls" == "1" ]]; then
-    info "Настройка TLS/nginx для ${DOMAIN}"
-    setup_tls
+    if [[ "$NO_SSL" == "1" ]]; then
+      info "SSL/nginx не устанавливаются (--no-ssl): используются сертификаты из proxy-контейнера"
+      route_prepare_external_tls
+    else
+      apply_decoy_site_source
+      info "Настройка TLS/nginx для ${DOMAIN}"
+      setup_tls
+    fi
   else
     info "TLS/nginx не требуются (выбран только REALITY)"
   fi

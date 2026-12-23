@@ -32,7 +32,7 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION="1.5.1"
+SCRIPT_VERSION="1.5.2"
 
 # ------------------------------ цвета / вывод --------------------------------
 if [[ -t 1 ]]; then
