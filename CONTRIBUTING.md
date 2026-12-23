@@ -10,6 +10,7 @@ proxy-протоколы/режимы, если они не ломают сущ�
    ```bash
    bash -n ma-proxy-installer.sh
    bash -n ma-proxy-route-installer.sh
+   bash -n ma-proxy-nginx-front.sh
    ```
 
 2. Для изменений установщика по возможности выполните безопасный dry-run:

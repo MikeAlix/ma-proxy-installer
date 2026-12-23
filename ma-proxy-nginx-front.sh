@@ -1,0 +1,455 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  ma-proxy-nginx-front.sh — интерактивная настройка внешнего nginx-фронта
+#  для домена MA Proxy, стоящего перед Incus-контейнером с Xray.
+#
+#  Что настраивает:
+#    - L4 stream-проброс TCP-портов Xray (VLESS+TLS+Vision / REALITY /
+#      XHTTP / WebSocket / gRPC / Trojan / AnyTLS / NaiveProxy / Mieru)
+#      и, при желании, UDP-порта Hysteria2;
+#    - HTTP/HTTPS-сайт домена: заглушку и/или HTTPS-подписку через
+#      reverse proxy к nginx внутри Incus-контейнера.
+#
+#  Скрипт НЕ устанавливает nginx/certbot/сертификат: внешний nginx и SSL
+#  должны уже работать. Сертификат нужен только для HTTP/HTTPS-части.
+# =============================================================================
+
+set -Eeuo pipefail
+umask 022
+
+VERSION="1.0.0"
+
+if [[ -t 1 ]]; then
+  C_RED=$'\e[31m'; C_GREEN=$'\e[32m'; C_YELLOW=$'\e[33m'
+  C_BLUE=$'\e[34m'; C_RESET=$'\e[0m'
+else
+  C_RED=""; C_GREEN=""; C_YELLOW=""; C_BLUE=""; C_RESET=""
+fi
+info() { printf '%s[*]%s %s\n' "$C_BLUE" "$C_RESET" "$*"; }
+ok()   { printf '%s[+]%s %s\n' "$C_GREEN" "$C_RESET" "$*"; }
+warn() { printf '%s[!]%s %s\n' "$C_YELLOW" "$C_RESET" "$*" >&2; }
+die()  { printf '%s[x]%s %s\n' "$C_RED" "$C_RESET" "$*" >&2; exit 1; }
+
+NGINX_CONF="${NGINX_CONF:-/etc/nginx/nginx.conf}"
+STREAM_DIR="${STREAM_DIR:-/etc/nginx/stream.d}"
+SITES_AVAIL="${SITES_AVAIL:-/etc/nginx/sites-available}"
+SITES_ENABLED="${SITES_ENABLED:-/etc/nginx/sites-enabled}"
+
+DOMAIN_ARG=""
+INNER_ARG=""
+PORTS_ARG=""
+UDP_PORT_ARG=""
+INNER_HTTP_PORT_ARG=""
+INNER_SUB_PORT_ARG=""
+CERT_ARG=""
+KEY_ARG=""
+NO_HTTP=0
+NO_SUB=0
+NO_UDP=0
+DRY_RUN=0
+ASSUME_YES=0
+
+DEFAULT_TCP_PORTS="8444,8445,8446,8447,8448,8449,8450,8451,8452"
+DEFAULT_UDP_PORT="9443"
+
+usage() {
+  cat <<'EOF'
+ma-proxy-nginx-front.sh — интерактивная настройка внешнего nginx перед
+Incus-контейнером с Xray/MA Proxy.
+
+Опции (все необязательны; без них значения запрашиваются интерактивно):
+  --domain <d>              Публичный домен (например route-01.example.com)
+  --inner-ip <ip>           IP или hostname внутреннего Incus-контейнера
+  --ports <csv>             TCP-порты для stream-проброса
+                            (по умолчанию 8444–8452; "none" — не настраивать)
+  --udp-port <n|none>       UDP-порт Hysteria2 (по умолчанию 9443; none — выкл.)
+  --http-port <n>           Внутренний HTTP-порт заглушки (по умолчанию 80)
+  --subscription-port <n>   Внутренний HTTPS-порт подписки (по умолчанию 443)
+  --no-http                 Не проксировать HTTP-заглушку
+  --no-subscription         Не проксировать HTTPS-подписку
+  --no-udp                  Не пробрасывать Hysteria2 UDP
+  --cert <file>             fullchain сертификата (по умолчанию LE-путь)
+  --key <file>              privkey сертификата
+  --dry-run                 Только показать конфиги, ничего не менять
+  --yes                     Не задавать подтверждающие вопросы
+  -h, --help                Эта справка
+  --version                 Версия
+
+Перед запуском:
+  - внешний nginx должен быть установлен и активен;
+  - сертификат для домена должен существовать (для HTTP/HTTPS-части);
+  - внутренний контейнер должен быть доступен по IP/hostname из внешнего;
+  - порты должны быть открыты в firewall хоста/провайдера.
+EOF
+}
+
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --domain)            [[ $# -ge 2 ]] || die "--domain требует значение"; DOMAIN_ARG="$2"; shift 2 ;;
+      --domain=*)          DOMAIN_ARG="${1#*=}"; shift ;;
+      --inner-ip)          [[ $# -ge 2 ]] || die "--inner-ip требует значение"; INNER_ARG="$2"; shift 2 ;;
+      --inner-ip=*)        INNER_ARG="${1#*=}"; shift ;;
+      --ports)             [[ $# -ge 2 ]] || die "--ports требует значение"; PORTS_ARG="$2"; shift 2 ;;
+      --ports=*)           PORTS_ARG="${1#*=}"; shift ;;
+      --udp-port)          [[ $# -ge 2 ]] || die "--udp-port требует значение"; UDP_PORT_ARG="$2"; shift 2 ;;
+      --udp-port=*)        UDP_PORT_ARG="${1#*=}"; shift ;;
+      --http-port)         [[ $# -ge 2 ]] || die "--http-port требует значение"; INNER_HTTP_PORT_ARG="$2"; shift 2 ;;
+      --http-port=*)       INNER_HTTP_PORT_ARG="${1#*=}"; shift ;;
+      --subscription-port) [[ $# -ge 2 ]] || die "--subscription-port требует значение"; INNER_SUB_PORT_ARG="$2"; shift 2 ;;
+      --subscription-port=*) INNER_SUB_PORT_ARG="${1#*=}"; shift ;;
+      --cert)              [[ $# -ge 2 ]] || die "--cert требует значение"; CERT_ARG="$2"; shift 2 ;;
+      --cert=*)            CERT_ARG="${1#*=}"; shift ;;
+      --key)               [[ $# -ge 2 ]] || die "--key требует значение"; KEY_ARG="$2"; shift 2 ;;
+      --key=*)             KEY_ARG="${1#*=}"; shift ;;
+      --no-http)           NO_HTTP=1; shift ;;
+      --no-subscription)   NO_SUB=1; shift ;;
+      --no-udp)            NO_UDP=1; shift ;;
+      --dry-run)           DRY_RUN=1; shift ;;
+      --yes|-y)            ASSUME_YES=1; shift ;;
+      -h|--help)           usage; exit 0 ;;
+      --version)           echo "ma-proxy-nginx-front $VERSION"; exit 0 ;;
+      *)                   die "Неизвестный аргумент: $1 (см. --help)" ;;
+    esac
+  done
+}
+
+ask() {
+  local prompt="$1" default="$2" var="$3" val=""
+  if [[ "$ASSUME_YES" == "1" && -n "$default" ]]; then
+    val="$default"
+  else
+    read -r -p "${prompt}${default:+ [$default]}: " val || true
+    val="${val:-$default}"
+  fi
+  printf -v "$var" '%s' "$val"
+}
+
+ask_yes_no() {
+  local prompt="$1" default="$2" var="$3" ans=""
+  if [[ "$ASSUME_YES" == "1" ]]; then
+    printf -v "$var" '%s' "$default"
+    return 0
+  fi
+  while :; do
+    read -r -p "${prompt} [$([[ "$default" == "y" ]] && echo "Y/n" || echo "y/N")]: " ans || true
+    ans="${ans:-$default}"
+    case "${ans,,}" in
+      y|yes|д|да) printf -v "$var" 'y'; return 0 ;;
+      n|no|н|нет) printf -v "$var" 'n'; return 0 ;;
+      *) warn "Ответьте y или n" ;;
+    esac
+  done
+}
+
+valid_domain() {
+  local d="$1"
+  [[ "$d" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]]
+}
+
+valid_port() {
+  local p="$1"
+  [[ "$p" =~ ^[0-9]+$ ]] && (( 10#$p >= 1 && 10#$p <= 65535 ))
+}
+
+check_nginx_stream() {
+  command -v nginx >/dev/null 2>&1 || die "nginx не установлен"
+  if ! nginx -V 2>&1 | grep -q -- '--with-stream'; then
+    die "nginx собран без stream. Установите libnginx-mod-stream (Debian: apt install libnginx-mod-stream) или используйте Incus proxy/nftables для портов."
+  fi
+}
+
+parse_ports_csv() {
+  local csv="$1" var_name="$2" p
+  local -a result=()
+  local -A seen=()
+  local -a items=()
+  IFS=',' read -r -a items <<< "$csv"
+  for p in "${items[@]}"; do
+    p="${p//[[:space:]]/}"
+    [[ -n "$p" ]] || continue
+    valid_port "$p" || die "Некорректный TCP-порт: ${p}"
+    p=$((10#$p))
+    if [[ "$p" == "80" || "$p" == "443" ]]; then
+      die "Порт ${p} зарезервирован под HTTP/HTTPS внешнего nginx; не включайте его в stream-порты."
+    fi
+    if [[ -z "${seen[$p]:-}" ]]; then
+      seen["$p"]=1
+      result+=("$p")
+    fi
+  done
+  printf -v "$var_name" '%s' "${result[*]}"
+}
+
+main() {
+  parse_args "$@"
+
+  local domain="$DOMAIN_ARG" inner_ip="$INNER_ARG"
+  local ports_csv="$PORTS_ARG" udp_port="$UDP_PORT_ARG"
+  local inner_http_port="$INNER_HTTP_PORT_ARG" inner_sub_port="$INNER_SUB_PORT_ARG"
+  local cert="$CERT_ARG" key="$KEY_ARG"
+  local ans enable_http enable_sub
+
+  if [[ "$DRY_RUN" != "1" && "$EUID" -ne 0 ]]; then
+    die "Запустите от root: sudo bash $0"
+  fi
+  command -v nginx >/dev/null 2>&1 || die "nginx не установлен"
+
+  ask "Домен (публичный, например route-01.example.com)" "${domain:-route-01.example.com}" domain
+  valid_domain "$domain" || die "Некорректный домен: ${domain}"
+  domain="${domain,,}"
+
+  ask "IP или hostname внутреннего Incus-контейнера" "${inner_ip:-10.10.10.20}" inner_ip
+  inner_ip="${inner_ip//[[:space:]]/}"
+  [[ -n "$inner_ip" ]] || die "Нужен IP/hostname внутреннего контейнера"
+  if ! [[ "$inner_ip" =~ ^[0-9.]+$ ]] && ! getent hosts "$inner_ip" >/dev/null 2>&1; then
+    warn "Не удалось разрешить ${inner_ip}; проверьте имя/IP внутреннего контейнера."
+  fi
+
+  ask "TCP-порты stream-проброса (запятая; none — без stream)" "${ports_csv:-$DEFAULT_TCP_PORTS}" ports_csv
+  if [[ "$ports_csv" == "none" ]]; then ports_csv=""; fi
+  local tcp_ports=""
+  if [[ -n "$ports_csv" ]]; then
+    parse_ports_csv "$ports_csv" tcp_ports
+  fi
+
+  if [[ "$NO_UDP" == "1" ]]; then
+    udp_port="none"
+  else
+    ask "UDP-порт Hysteria2 (none — не пробрасывать)" "${udp_port:-$DEFAULT_UDP_PORT}" udp_port
+  fi
+  if [[ "$udp_port" == "none" || -z "$udp_port" ]]; then udp_port=""; fi
+  if [[ -n "$udp_port" ]]; then
+    valid_port "$udp_port" || die "Некорректный UDP-порт: ${udp_port}"
+    udp_port=$((10#$udp_port))
+  fi
+
+  if [[ "$NO_HTTP" == "1" ]]; then enable_http="n"; else
+    ask_yes_no "Проксировать HTTP-заглушку/сайт во внутренний контейнер?" "y" enable_http
+  fi
+  if [[ "$enable_http" == "y" ]]; then
+    ask "Внутренний HTTP-порт заглушки" "${inner_http_port:-80}" inner_http_port
+    valid_port "$inner_http_port" || die "Некорректный внутренний HTTP-порт: ${inner_http_port}"
+    inner_http_port=$((10#$inner_http_port))
+  else
+    inner_http_port=""
+  fi
+
+  if [[ "$NO_SUB" == "1" ]]; then enable_sub="n"; else
+    ask_yes_no "Проксировать HTTPS-подписку (/s/) во внутренний контейнер?" "y" enable_sub
+  fi
+  if [[ "$enable_sub" == "y" ]]; then
+    ask "Внутренний HTTPS-порт подписки" "${inner_sub_port:-443}" inner_sub_port
+    valid_port "$inner_sub_port" || die "Некорректный внутренний HTTPS-порт: ${inner_sub_port}"
+    inner_sub_port=$((10#$inner_sub_port))
+  else
+    inner_sub_port=""
+  fi
+
+  local need_web=0
+  if [[ "$enable_http" == "y" || "$enable_sub" == "y" ]]; then need_web=1; fi
+
+  if [[ "$need_web" == "1" ]]; then
+    ask "Путь к fullchain сертификата" "${cert:-/etc/letsencrypt/live/${domain}/fullchain.pem}" cert
+    ask "Путь к privkey сертификата" "${key:-/etc/letsencrypt/live/${domain}/privkey.pem}" key
+    if [[ "$DRY_RUN" != "1" ]]; then
+      [[ -s "$cert" ]] || die "Не найден сертификат: ${cert}"
+      [[ -s "$key" ]] || die "Не найден ключ: ${key}"
+    fi
+  else
+    cert=""; key=""
+  fi
+
+  local stream_file="${STREAM_DIR}/${domain}.conf"
+  local site_file="${SITES_AVAIL}/${domain}.conf"
+  local site_link="${SITES_ENABLED}/${domain}.conf"
+  local work
+  work=$(mktemp -d /tmp/ma-proxy-nginx-front.XXXXXX) || die "Не удалось создать временный каталог"
+  # shellcheck disable=SC2064
+  trap "rm -rf '$work'" EXIT
+  local stream_tmp="${work}/stream.conf" site_tmp="${work}/site.conf"
+
+  if [[ -n "$tcp_ports" || -n "$udp_port" ]]; then
+    check_nginx_stream
+    {
+      printf '# Managed by ma-proxy-nginx-front.sh for %s\n' "$domain"
+      local p
+      for p in ${tcp_ports}; do
+        cat <<EOF
+server {
+    listen ${p};
+    proxy_connect_timeout 5s;
+    proxy_timeout 1h;
+    proxy_pass ${inner_ip}:${p};
+}
+EOF
+      done
+      if [[ -n "$udp_port" ]]; then
+        cat <<EOF
+server {
+    listen ${udp_port} udp;
+    proxy_timeout 1h;
+    proxy_pass ${inner_ip}:${udp_port};
+}
+EOF
+      fi
+    } > "$stream_tmp"
+  fi
+
+  if [[ "$need_web" == "1" ]]; then
+    {
+      printf '# Managed by ma-proxy-nginx-front.sh for %s\n' "$domain"
+      cat <<EOF
+server {
+    listen 80;
+    listen [::]:80;
+    server_name ${domain};
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/letsencrypt;
+    }
+
+    location / {
+        return 301 https://\$host\$request_uri;
+    }
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+    server_name ${domain};
+
+    ssl_certificate     ${cert};
+    ssl_certificate_key ${key};
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+
+    server_tokens off;
+    access_log /var/log/nginx/${domain}.access.log;
+    error_log  /var/log/nginx/${domain}.error.log;
+EOF
+      if [[ "$enable_sub" == "y" ]]; then
+        cat <<EOF
+
+    location /s/ {
+        proxy_pass https://${inner_ip}:${inner_sub_port};
+        proxy_http_version 1.1;
+        proxy_ssl_server_name on;
+        proxy_ssl_name ${domain};
+        proxy_ssl_verify off;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+    }
+EOF
+      fi
+      if [[ "$enable_http" == "y" ]]; then
+        cat <<EOF
+
+    location / {
+        proxy_pass http://${inner_ip}:${inner_http_port};
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+    }
+EOF
+      else
+        cat <<'EOF'
+
+    location / {
+        return 404;
+    }
+EOF
+      fi
+      cat <<'EOF'
+}
+EOF
+    } > "$site_tmp"
+  fi
+
+  if [[ "$DRY_RUN" == "1" ]]; then
+    info "DRY-RUN: файлы не изменяются"
+    printf '\n===== %s =====\n' "$stream_file"
+    if [[ -f "$stream_tmp" ]]; then cat "$stream_tmp"; else echo "(stream не настраивается)"; fi
+    printf '\n===== %s =====\n' "$site_file"
+    if [[ -f "$site_tmp" ]]; then cat "$site_tmp"; else echo "(HTTP/HTTPS-сайт не настраивается)"; fi
+    return 0
+  fi
+
+  if [[ -e "$stream_file" || -e "$site_file" || -L "$site_link" ]]; then
+    if [[ "$ASSUME_YES" == "1" ]]; then
+      ans="y"
+    else
+      ask_yes_no "Файлы nginx для ${domain} уже существуют. Перезаписать?" "n" ans
+    fi
+    [[ "$ans" == "y" ]] || die "Отменено пользователем"
+  fi
+
+  mkdir -p "$STREAM_DIR" "$SITES_AVAIL" "$SITES_ENABLED" "$work/backup" || die "Не удалось создать каталоги nginx"
+  local had_stream=0 had_site=0 had_link=0 had_conf=0
+  if [[ -f "$stream_file" ]]; then cp -a "$stream_file" "$work/backup/stream.conf"; had_stream=1; fi
+  if [[ -f "$site_file" ]]; then cp -a "$site_file" "$work/backup/site.conf"; had_site=1; fi
+  if [[ -L "$site_link" || -e "$site_link" ]]; then cp -a "$site_link" "$work/backup/site.link"; had_link=1; fi
+  if [[ -n "$tcp_ports" || -n "$udp_port" ]]; then
+    if [[ -f "$NGINX_CONF" ]]; then cp -a "$NGINX_CONF" "$work/backup/nginx.conf"; had_conf=1; fi
+  fi
+
+  rollback() {
+    warn "Откат изменений nginx..."
+    if [[ "$had_stream" == "1" ]]; then cp -a "$work/backup/stream.conf" "$stream_file"; else rm -f "$stream_file"; fi
+    if [[ "$had_site" == "1" ]]; then cp -a "$work/backup/site.conf" "$site_file"; else rm -f "$site_file"; fi
+    if [[ "$had_link" == "1" ]]; then cp -a "$work/backup/site.link" "$site_link"; else rm -f "$site_link"; fi
+    if [[ "$had_conf" == "1" ]]; then cp -a "$work/backup/nginx.conf" "$NGINX_CONF"; fi
+  }
+
+  if [[ -n "$tcp_ports" || -n "$udp_port" ]]; then
+    install -m 644 "$stream_tmp" "$stream_file" || { rollback; die "Не удалось записать ${stream_file}"; }
+    if ! grep -Fq "include ${STREAM_DIR}/*.conf;" "$NGINX_CONF" 2>/dev/null; then
+      if grep -qE '^[[:space:]]*stream[[:space:]]*\{' "$NGINX_CONF" 2>/dev/null; then
+        rollback
+        die "В ${NGINX_CONF} уже есть блок stream{}; добавьте в него вручную: include ${STREAM_DIR}/*.conf;"
+      fi
+      {
+        printf '\n# ma-proxy-nginx-front: stream include\n'
+        printf 'stream {\n'
+        printf '    include %s/*.conf;\n' "$STREAM_DIR"
+        printf '}\n'
+      } >> "$NGINX_CONF" || { rollback; die "Не удалось обновить ${NGINX_CONF}"; }
+    fi
+  fi
+
+  if [[ "$need_web" == "1" ]]; then
+    install -m 644 "$site_tmp" "$site_file" || { rollback; die "Не удалось записать ${site_file}"; }
+    ln -sfn "$site_file" "$site_link" || { rollback; die "Не удалось создать symlink ${site_link}"; }
+  fi
+
+  nginx -t 2>&1 || { rollback; die "nginx -t не прошёл; изменения откатаны"; }
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl reload nginx 2>&1 || { rollback; nginx -t >/dev/null 2>&1 && systemctl reload nginx >/dev/null 2>&1 || true; die "Не удалось перезагрузить nginx; изменения откатаны"; }
+  else
+    nginx -s reload 2>&1 || { rollback; die "Не удалось перезагрузить nginx; изменения откатаны"; }
+  fi
+  rm -rf "$work"
+  trap - EXIT
+
+  ok "Готово: ${domain} -> ${inner_ip}"
+  if [[ -n "$tcp_ports" || -n "$udp_port" ]]; then
+    printf '  Stream TCP: %s\n' "${tcp_ports:-нет}"
+    printf '  Stream UDP: %s\n' "${udp_port:-нет}"
+    printf '  Файл: %s\n' "$stream_file"
+  fi
+  if [[ "$need_web" == "1" ]]; then
+    printf '  HTTP-сайт: %s -> %s:%s\n' "$domain" "$inner_ip" "${inner_http_port:-—}"
+    if [[ "$enable_sub" == "y" ]]; then
+      printf '  Подписка: https://%s/s/... -> https://%s:%s/s/...\n' "$domain" "$inner_ip" "$inner_sub_port"
+    fi
+    printf '  Файл: %s\n' "$site_file"
+  fi
+  printf '  Проверьте: curl -I https://%s/\n' "$domain"
+}
+
+main "$@"

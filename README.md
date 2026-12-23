@@ -670,6 +670,48 @@ sudo bash ma-proxy-route-installer.sh --subscription-only
 - для белого списка должен быть разрешён IP именно route-02; «чистый» IP сам по
   себе при белом списке не помогает.
 
+## Внешний nginx-фронт для Incus (`ma-proxy-nginx-front.sh`)
+
+Если `nginx` с SSL стоит во внешнем контейнере, а Xray-протоколы — во
+внутреннем Incus-контейнере, конфиги можно сгенерировать интерактивно:
+
+```bash
+sudo bash ma-proxy-nginx-front.sh
+```
+
+Скрипт спросит:
+
+- публичный домен (например `route-01.web-zapravka.ru`);
+- IP/hostname внутреннего контейнера;
+- TCP-порты для L4-проброса через `stream` (по умолчанию `8444–8452`);
+- UDP-порт Hysteria2 (по умолчанию `9443`, можно отключить);
+- нужно ли проксировать HTTP-заглушку и HTTPS-подписку `/s/`;
+- пути к `fullchain.pem`/`privkey.pem` (по умолчанию
+  `/etc/letsencrypt/live/<домен>/...`).
+
+Что создаётся:
+
+- `/etc/nginx/stream.d/<домен>.conf` — блоки `server` для TCP-портов
+  (и UDP Hysteria2), передающие трафик на `<inner-ip>:<port>` без
+  расшифровки TLS;
+- `/etc/nginx/sites-available/<домен>.conf` и symlink в `sites-enabled` —
+  HTTP→HTTPS, заглушка через внутренний nginx и `/s/` через HTTPS к
+  внутреннему nginx;
+- при отсутствии `stream` в `/etc/nginx/nginx.conf` туда добавляется
+  `stream { include /etc/nginx/stream.d/*.conf; }`.
+
+Перед перезагрузкой выполняется `nginx -t`; при ошибке изменения
+откатываются. Есть `--dry-run` (только показать конфиги), `--yes` и флаги
+`--domain`, `--inner-ip`, `--ports`, `--udp-port`, `--http-port`,
+`--subscription-port`, `--cert`, `--key`, `--no-http`, `--no-subscription`,
+`--no-udp` — подробности в `--help`.
+
+Ограничения: скрипт не устанавливает nginx/certbot и не выпускает
+сертификат; внешний nginx и сертификат должны уже существовать. Если в
+`nginx.conf` уже есть собственный блок `stream {}`, скрипт остановится и
+попросит вручную добавить в него `include /etc/nginx/stream.d/*.conf;`.
+Порты `80/443` в stream не включаются — они остаются HTTP/HTTPS-сайту.
+
 ## Безопасность
 
 - Ссылки, QR, `/etc/ma-proxy-installer/state.env`, подписка и URL подписки —
@@ -715,6 +757,9 @@ sudo bash ma-proxy-route-installer.sh --subscription-only
 - [`ma-proxy-route-installer.sh`](./ma-proxy-route-installer.sh) — входной
   узел-маршрутизатор: VLESS+TLS+Vision, сертификат/nginx, outbound на
   основной сервер, routing RU → direct, клиентские файлы и подписка.
+- [`ma-proxy-nginx-front.sh`](./ma-proxy-nginx-front.sh) — интерактивная
+  настройка внешнего nginx перед Incus-контейнером: stream-проброс портов,
+  HTTPS-сайт и подписка.
 - [`protocols-comparison.md`](./protocols-comparison.md) — сравнение протоколов.
 - [`LICENSE`](./LICENSE) — GNU GPL v3.0.
 - [`CHANGELOG.md`](./CHANGELOG.md) — история изменений.
