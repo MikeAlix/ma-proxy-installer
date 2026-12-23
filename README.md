@@ -705,6 +705,80 @@ sudo bash ma-proxy-route-installer.sh \
 других); если найден — путь подставляется как значение по умолчанию, а в
 неинтерактивном режиме используется автоматически.
 
+### Как получить `VLESS_UUID` и WebSocket path
+
+Это два разных значения, их легко перепутать:
+
+- **`VLESS_UUID` основного сервера** нужен route-установщику для outbound
+  (`--upstream-uuid`). Его берут на основном сервере (например, route-02),
+  а не на route-01;
+- **`WS_PATH` route-узла** нужен для входа клиентов и внешнего nginx
+  (`--ws-path`). Его берут на route-01 в `/etc/ma-proxy-route-installer/state.env`;
+- **`VLESS_PATH` основного сервера** — это WebSocket path его WS-inbound;
+  он нужен для outbound route-узла (`--upstream-path`).
+
+#### VLESS_UUID основного сервера
+
+В контейнере основного сервера:
+
+```bash
+# новый путь установки
+sudo grep '^VLESS_UUID=' /etc/ma-proxy-installer/state.env
+
+# старый путь установки (vpn-installer)
+sudo grep '^VLESS_UUID=' /etc/vpn-installer/state.env
+
+# если путь не знаете — найти все state.env
+sudo find /etc -maxdepth 3 -name state.env \
+  -exec grep -H '^VLESS_UUID=' {} +
+```
+
+В поле скрипта вводится только само значение UUID, без кавычек и без
+`VLESS_UUID=`. Если state.env утерян, UUID можно получить из конфига Xray:
+
+```bash
+sudo jq -r '.inbounds[] | select(.protocol=="vless") |
+  .settings.clients[].id' /usr/local/etc/xray/config.json | sort -u
+```
+
+#### WebSocket path route-узла (вход для клиентов и nginx)
+
+На route-01, в контейнере с Xray:
+
+```bash
+sudo grep -E '^(DOMAIN|EXTERNAL_TLS|INSTALLED|WS_PATH|WS_PORT|VLESS_PATH)=' \
+  /etc/ma-proxy-route-installer/state.env
+
+sudo cat /root/ma-proxy-route-client/vless-ws-tls.txt
+```
+
+В режиме `--external-tls` путь генерируется автоматически и хранится как
+`WS_PATH` (например, `/1914faf7fefdf715`); именно он передаётся в
+`ma-proxy-nginx-front.sh --ws-path ...` и попадает в клиентскую ссылку
+как `path=%2F...`. Для более старых установок без `WS_PATH` используется
+`VLESS_PATH`. Путь должен начинаться с `/`.
+
+#### WebSocket path основного сервера (для outbound)
+
+На основном сервере (например, route-02):
+
+```bash
+sudo grep '^VLESS_PATH=' /etc/vpn-installer/state.env
+# либо для нового пути установки:
+sudo grep '^VLESS_PATH=' /etc/ma-proxy-installer/state.env
+```
+
+Или прямо из Xray-конфига:
+
+```bash
+sudo jq -r '.inbounds[] | select(.tag=="vless-tls-ws") |
+  .streamSettings.wsSettings.path' /usr/local/etc/xray/config.json
+```
+
+Это значение указывается в route-установщике как
+`--upstream-path <VLESS_PATH>` / в ответе на вопрос
+`WebSocket path (например /abc123)`.
+
 Что настраивается:
 
 - Xray inbound-ы выбранных протоколов; для каждого генерируются ссылка,

@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.6 — 2026-12-24
+
+- README: добавлен раздел «Как получить `VLESS_UUID` и WebSocket path» —
+  где брать `VLESS_UUID` основного сервера, `WS_PATH` route-узла для
+  входа/nginx и `VLESS_PATH` основного сервера для upstream-outbound,
+  включая старые пути `/etc/vpn-installer/state.env` и резервное чтение
+  из конфига Xray.
+
 ## 1.5.5 — 2026-12-23
 
 - `ma-proxy-route-installer.sh`: автоматический выбор upstream-протокола
