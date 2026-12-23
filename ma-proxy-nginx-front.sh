@@ -18,7 +18,7 @@
 set -Eeuo pipefail
 umask 022
 
-VERSION="1.1.2"
+VERSION="1.1.3"
 
 if [[ -t 1 ]]; then
   C_RED=$'\e[31m'; C_GREEN=$'\e[32m'; C_YELLOW=$'\e[33m'
@@ -131,15 +131,15 @@ ask() {
 }
 
 ask_yes_no() {
-  local prompt="$1" default="$2" var="$3" ans=""
+  local prompt="$1" default="$2" var="$3" reply=""
   if [[ "$ASSUME_YES" == "1" ]]; then
     printf -v "$var" '%s' "$default"
     return 0
   fi
   while :; do
-    read -r -p "${prompt} [$([[ "$default" == "y" ]] && echo "Y/n" || echo "y/N")]: " ans || true
-    ans="${ans:-$default}"
-    case "${ans,,}" in
+    read -r -p "${prompt} [$([[ "$default" == "y" ]] && echo "Y/n" || echo "y/N")]: " reply || true
+    reply="${reply:-$default}"
+    case "${reply,,}" in
       y|yes|д|да) printf -v "$var" 'y'; return 0 ;;
       n|no|н|нет) printf -v "$var" 'n'; return 0 ;;
       *) warn "Ответьте y или n" ;;
