@@ -18,7 +18,7 @@
 set -Eeuo pipefail
 umask 022
 
-VERSION="1.2.0"
+VERSION="1.2.1"
 
 if [[ -t 1 ]]; then
   C_RED=$'\e[31m'; C_GREEN=$'\e[32m'; C_YELLOW=$'\e[33m'
@@ -512,13 +512,18 @@ main() {
 
   if [[ -n "$tcp_ports" || -n "$udp_port" ]]; then
     check_nginx_stream
+    local stream_ipv6=0
+    if [[ -r /proc/net/if_inet6 && -s /proc/net/if_inet6 ]]; then stream_ipv6=1; fi
     {
       printf '# Managed by ma-proxy-nginx-front.sh for %s\n' "$domain"
-      local p
+      local p v6_line
       for p in ${tcp_ports}; do
+        v6_line=""
+        if [[ "$stream_ipv6" == "1" ]]; then v6_line="    listen [::]:${p};"; fi
         cat <<EOF
 server {
     listen ${p};
+${v6_line}
     proxy_connect_timeout 5s;
     proxy_timeout 1h;
     proxy_pass ${inner_ip}:${p};
@@ -526,9 +531,12 @@ server {
 EOF
       done
       if [[ -n "$udp_port" ]]; then
+        v6_line=""
+        if [[ "$stream_ipv6" == "1" ]]; then v6_line="    listen [::]:${udp_port} udp;"; fi
         cat <<EOF
 server {
     listen ${udp_port} udp;
+${v6_line}
     proxy_timeout 1h;
     proxy_pass ${inner_ip}:${udp_port};
 }
@@ -579,6 +587,7 @@ server {
     ssl_certificate_key ${key};
     ssl_protocols TLSv1.2 TLSv1.3;
     ssl_prefer_server_ciphers off;
+    add_header Strict-Transport-Security "max-age=31536000" always;
 
     server_tokens off;
     access_log /var/log/nginx/${domain}.access.log;
