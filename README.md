@@ -1,5 +1,18 @@
 # MA Proxy Installer для Debian 13
 
+Кратко, зачем каждый скрипт в репозитории:
+
+- `ma-proxy-installer.sh` — основной установщик: разворачивает proxy-протоколы
+  (Xray, Hysteria2, Mieru, NaiveProxy, AnyTLS и др.), выпускает TLS-сертификаты,
+  генерирует клиентские файлы и публикует HTTPS-подписку.
+- `ma-proxy-route-installer.sh` — автономный установщик входного route-узла:
+  маршрутизирует российские домены/IP напрямую, остальной трафик — на
+  зарубежный основной сервер; генерирует клиентские файлы и подписку для route-узла.
+- `ma-proxy-nginx-front.sh` — настраивает внешний nginx-фронт: L4 `stream`-проброс
+  портов Xray/Hysteria2 и HTTP/HTTPS-проксирование заглушки и подписки к
+  Incus-контейнеру; при отсутствии `nginx` может установить `nginx` и
+  `libnginx-mod-stream`.
+
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 ![Debian 13](https://img.shields.io/badge/Debian-13%20trixie-A81D33?logo=debian&logoColor=white)
 [![MA Proxy](https://img.shields.io/badge/MA%20Proxy-client%20project-2F7BFF)](https://github.com/MikeAlix/MA-Proxy)
