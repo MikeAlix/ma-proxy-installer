@@ -10,15 +10,16 @@
 #    - HTTP/HTTPS-сайт домена: заглушку и/или HTTPS-подписку через
 #      reverse proxy к nginx внутри Incus-контейнера.
 #
-#  Скрипт НЕ устанавливает nginx. Если сертификата для домена ещё нет,
-#  скрипт может выпустить его через Let's Encrypt (certbot) и при
-#  необходимости установить пакет certbot.
+#  Если nginx отсутствует, скрипт может установить nginx и
+#  libnginx-mod-stream через apt-get (интерактивно или с --yes). Если
+#  сертификата для домена ещё нет, скрипт может выпустить его через
+#  Let's Encrypt (certbot) и при необходимости установить пакет certbot.
 # =============================================================================
 
 set -Eeuo pipefail
 umask 022
 
-VERSION="1.2.1"
+VERSION="1.3.0"
 
 if [[ -t 1 ]]; then
   C_RED=$'\e[31m'; C_GREEN=$'\e[32m'; C_YELLOW=$'\e[33m'
@@ -87,7 +88,8 @@ Incus-контейнером с Xray/MA Proxy.
   --version                 Версия
 
 Перед запуском:
-  - внешний nginx должен быть установлен и активен;
+  - если nginx отсутствует, скрипт предложит установить nginx и libnginx-mod-stream (нужен apt-get/root);
+  - внешний nginx должен быть активен (скрипт запустит/перезагрузит его);
   - сертификат для домена должен существовать (для HTTP/HTTPS-части);
   - внутренний контейнер должен быть доступен по IP/hostname из внешнего;
   - порты должны быть открыты в firewall хоста/провайдера.
@@ -188,8 +190,31 @@ valid_port() {
   [[ "$p" =~ ^[0-9]+$ ]] && (( 10#$p >= 1 && 10#$p <= 65535 ))
 }
 
+ensure_nginx_installed() {
+  if command -v nginx >/dev/null 2>&1; then return 0; fi
+  if [[ "$DRY_RUN" == "1" ]]; then
+    warn "nginx не установлен (dry-run: установка не выполняется)"
+    return 0
+  fi
+  command -v apt-get >/dev/null 2>&1 \
+    || die "nginx не установлен, apt-get не найден; установите nginx и libnginx-mod-stream вручную."
+  local ans="n"
+  if [[ "$ASSUME_YES" == "1" ]]; then
+    ans="y"
+  else
+    ask_yes_no "nginx не установлен. Установить nginx и libnginx-mod-stream через apt-get?" "y" ans
+  fi
+  [[ "$ans" == "y" ]] || die "nginx не установлен. Установите: apt-get install -y nginx libnginx-mod-stream"
+  info "Установка nginx и libnginx-mod-stream..."
+  DEBIAN_FRONTEND=noninteractive apt-get update -y || die "apt-get update не удался"
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends nginx libnginx-mod-stream \
+    || die "Не удалось установить nginx/libnginx-mod-stream"
+  command -v nginx >/dev/null 2>&1 || die "nginx не найден после установки"
+  ok "nginx и libnginx-mod-stream установлены"
+}
+
 nginx_has_static_stream() {
-  nginx -V 2>&1 | grep -qE -- '--with-stream([[:space:]]|$)'
+  grep -qE -- '--with-stream([[:space:]]|$)' <<< "$(nginx -V 2>&1)"
 }
 
 nginx_stream_module_file() {
@@ -213,8 +238,14 @@ nginx_stream_module_loaded() {
 }
 
 check_nginx_stream() {
-  command -v nginx >/dev/null 2>&1 || die "nginx не установлен"
-  if ! nginx -V 2>&1 | grep -q -- '--with-stream'; then
+  if ! command -v nginx >/dev/null 2>&1; then
+    if [[ "$DRY_RUN" == "1" ]]; then
+      warn "nginx не установлен (dry-run: проверка stream пропущена)"
+      return 0
+    fi
+    die "nginx не установлен"
+  fi
+  if ! grep -q -- '--with-stream' <<< "$(nginx -V 2>&1)"; then
     die "nginx собран без stream. Используйте Incus proxy/nftables для портов или установите nginx с модулем stream."
   fi
   if nginx_stream_module_loaded; then
@@ -368,7 +399,7 @@ main() {
   if [[ "$DRY_RUN" != "1" && "$EUID" -ne 0 ]]; then
     die "Запустите от root: sudo bash $0"
   fi
-  command -v nginx >/dev/null 2>&1 || die "nginx не установлен"
+  ensure_nginx_installed
 
   if [[ -z "$mode" ]]; then
     if [[ "$ASSUME_YES" == "1" ]]; then
@@ -546,7 +577,8 @@ EOF
   fi
 
   if [[ "$need_web" == "1" ]]; then
-    local conn_var="ma_proxy_conn_$(printf '%s' "$domain" | tr '.-' '__')"
+    local conn_var
+    conn_var="ma_proxy_conn_$(printf '%s' "$domain" | tr '.-' '__')"
     local inner_ssl_verify
     if [[ "$INSECURE_INNER_SSL" == "1" ]]; then
       inner_ssl_verify="        proxy_ssl_verify off;"
