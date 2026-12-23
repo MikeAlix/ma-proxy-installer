@@ -11,6 +11,9 @@
 - В подсказках для `VLESS_UUID` добавлено уточнение, что UUID нужно брать
   на основном (зарубежном) сервере командой
   `sudo grep '^VLESS_UUID=' /etc/ma-proxy-installer/state.env`.
+- Подсказка для `VLESS_UUID` теперь ищет `state.env` и по новому, и по
+  старому пути через
+  `sudo find /etc -maxdepth 3 -name state.env -exec grep -H '^VLESS_UUID=' {} +`.
 - Добавлен выбор установки SSL: интерактивный вопрос, `--no-ssl` (SSL уже
   на внешнем proxy-контейнере; используются файлы из
   `/etc/ma-proxy-route-installer/tls/` или `--tls-cert`/`--tls-key`,
