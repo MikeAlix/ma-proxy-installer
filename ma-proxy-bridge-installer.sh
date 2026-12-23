@@ -9,9 +9,9 @@
 #
 #    /root/ma-proxy-handoff/
 #      route-02/
-#        route-02.env          state.env основного сервера (секреты, 600)
+#        route-02.env          отфильтрованный state основного сервера (только
+#                              нужные для upstream поля, 600; без приватных ключей)
 #        route-02-info.txt     VLESS_UUID, VLESS_PATH, порты и параметры
-#        client/               клиентские файлы основного сервера (если есть)
 #      route-01/
 #        route-01.env          домен, внутренний IP, режим, пути/порты
 #        route-01-info.txt     человекочитаемая сводка и следующие шаги
@@ -40,13 +40,14 @@
 set -Eeuo pipefail
 umask 077
 
-VERSION="1.0.0"
+VERSION="1.0.1"
 HANDOFF_ROOT="${HANDOFF_ROOT:-/root/ma-proxy-handoff}"
 PROXY_CLIENT_DIR="${PROXY_CLIENT_DIR:-/root/ma-proxy-client}"
 
 STAGE=""
 ROUTE_MODE=""
 PROXY_MODE="auto"
+INNER_IP=""
 declare -a EXTRA_ARGS=()
 WORK_DIR=""
 
@@ -54,6 +55,36 @@ info() { printf '[*] %s\n' "$*"; }
 ok()   { printf '[+] %s\n' "$*"; }
 warn() { printf '[!] %s\n' "$*" >&2; }
 die()  { printf '[x] %s\n' "$*" >&2; exit 1; }
+
+# Возвращает 0, если в EXTRA_ARGS запрошена только справка дочернего скрипта.
+is_child_help_mode() {
+  local a
+  for a in "${EXTRA_ARGS[@]}"; do
+    [[ "$a" == "--help" || "$a" == "-h" ]] && return 0
+  done
+  return 1
+}
+
+# Возвращает 0, если дочерний скрипт запускается в --dry-run.
+is_child_dry_run() {
+  local a
+  for a in "${EXTRA_ARGS[@]}"; do
+    [[ "$a" == "--dry-run" ]] && return 0
+  done
+  return 1
+}
+
+# Проверка, что каталог, которым управляет bridge (удаление/права), безопасен.
+validate_managed_dir() {
+  local d="$1"
+  [[ -n "$d" ]] || return 1
+  [[ "$d" == /* ]] || return 1
+  [[ "$d" != "/" ]] || return 1
+  case "$d" in
+    /bin|/sbin|/usr|/etc|/var|/boot|/lib|/lib64|/root|/home|/tmp|/dev|/proc|/sys|/run|/opt) return 1 ;;
+  esac
+  return 0
+}
 
 cleanup() {
   if [[ -n "$WORK_DIR" && -d "$WORK_DIR" ]]; then
@@ -81,6 +112,9 @@ ma-proxy-bridge-installer.sh — поэтапная установка proxy-м�
                            + HTTP-прокси WS/gRPC/XHTTP) или stream (L4-проброс портов)
   --proxy-client-dir <dir> Куда скопировать client/ на этапе 3
                            (по умолчанию /root/ma-proxy-client)
+  --inner-ip <ip|host>     Внутренний адрес route-01: на этапе 2 записывается
+                           в handoff, на этапе 3 — в --inner-ip nginx-фронта.
+                           По умолчанию определяется через hostname -I.
   -h, --help               Эта справка
   --version                Версия установщика
 
@@ -96,17 +130,18 @@ ma-proxy-bridge-installer.sh — поэтапная установка proxy-м�
   sudo bash ma-proxy-bridge-installer.sh --stage 1 \
     --domain route-02.web-zapravka.ru --protocols vision,ws,grpc \
     --email admin@example.com --yes
-  # Скопировать /root/ma-proxy-handoff/route-02/ на route-01
+  # Скопировать handoff route-02 на route-01:
+  scp -r /root/ma-proxy-handoff/route-02 root@route-01:/root/ma-proxy-handoff/
 
   # Этап 2: route-01 (run в его контейнере)
-  sudo cp -a /root/ma-proxy-handoff/route-02 /root/ma-proxy-handoff/
   sudo bash ma-proxy-bridge-installer.sh --stage 2 \
     --route-mode external \
     --handoff-root /root/ma-proxy-handoff \
     --protocols ws --domain route-01.web-zapravka.ru --yes
 
   # Этап 3: nginx-прокси (run в контейнере с nginx)
-  sudo cp -a /root/ma-proxy-handoff/route-01 /root/ma-proxy-handoff/
+  # Скопировать handoff route-01 на nginx-прокси:
+  scp -r /root/ma-proxy-handoff/route-01 root@proxy:/root/ma-proxy-handoff/
   sudo bash ma-proxy-bridge-installer.sh --stage 3 \
     --handoff-root /root/ma-proxy-handoff --yes
 
@@ -153,7 +188,14 @@ parse_args() {
         PROXY_CLIENT_DIR="$2"; shift 2 ;;
       --proxy-client-dir=*)
         PROXY_CLIENT_DIR="${1#*=}"; shift ;;
-      -h|--help) usage; exit 0 ;;
+      --inner-ip)
+        [[ $# -ge 2 ]] || die "--inner-ip требует значение"
+        INNER_IP="$2"; shift 2 ;;
+      --inner-ip=*)
+        INNER_IP="${1#*=}"; shift ;;
+      -h|--help)
+        if [[ -n "$STAGE" ]]; then EXTRA_ARGS+=("$1"); else usage; exit 0; fi
+        shift ;;
       --version) printf 'ma-proxy-bridge-installer %s\n' "$VERSION"; exit 0 ;;
       --) shift; EXTRA_ARGS+=("$@"); break ;;
       *) EXTRA_ARGS+=("$1"); shift ;;
@@ -176,6 +218,9 @@ parse_args() {
     auto|external|stream) ;;
     *) die "Неизвестный --proxy-mode: ${PROXY_MODE} (auto|external|stream)" ;;
   esac
+  if [[ -n "$INNER_IP" && "$INNER_IP" == *[[:space:]]* ]]; then
+    die "Некорректный --inner-ip: ${INNER_IP} (не должен содержать пробелов)"
+  fi
 }
 
 choose_stage() {
@@ -246,6 +291,10 @@ EOF
   if ! bash "$WORK_DIR/ma-proxy-installer.sh" "${EXTRA_ARGS[@]}"; then
     die "Этап 1: ma-proxy-installer.sh завершился с ошибкой"
   fi
+  if is_child_dry_run; then
+    info "--dry-run: handoff основного сервера не создаётся."
+    return 0
+  fi
 
   local state_file="" f
   for f in /etc/ma-proxy-installer/state.env /etc/vpn-installer/state.env; do
@@ -258,17 +307,36 @@ EOF
   local out="${HANDOFF_ROOT}/route-02"
   mkdir -p "$out" || die "Не удалось создать ${out}"
   chmod 700 "$HANDOFF_ROOT" "$out" 2>/dev/null || true
-  cp -f "$state_file" "$out/route-02.env" || die "Не удалось скопировать state в ${out}/route-02.env"
-  chmod 600 "$out/route-02.env"
 
-  local cdir="" c
-  for c in /root/ma-proxy-client /root/vpn-client; do
-    if [[ -d "$c" ]]; then cdir="$c"; break; fi
-  done
-  if [[ -n "$cdir" ]]; then
-    rm -rf "$out/client"
-    cp -a "$cdir" "$out/client" || warn "Не удалось скопировать клиентские файлы из ${cdir}"
-  fi
+  # Экспортируем только поля upstream, которые читает route-установщик.
+  # Приватные ключи/пароли основного сервера (REALITY_PRIVATE_KEY, пароли
+  # Trojan/AnyTLS/Naive/Hysteria2/Mieru и т.п.) на route-01 не передаются.
+  {
+    printf '# Отфильтрованный state основного сервера для route-установщика (этап 2).\n'
+    printf '# Содержит только upstream-параметры; приватные ключи/пароли не передаются.\n'
+    (
+      set +u
+      # shellcheck disable=SC1090
+      . "$state_file"
+      printf 'DOMAIN=%q\n' "${DOMAIN:-}"
+      printf 'PUBLIC_IP=%q\n' "${PUBLIC_IP:-}"
+      printf 'INSTALLED=%q\n' "${INSTALLED:-}"
+      printf 'VLESS_UUID=%q\n' "${VLESS_UUID:-}"
+      printf 'VLESS_PATH=%q\n' "${VLESS_PATH:-}"
+      printf 'VISION_PORT=%q\n' "${VISION_PORT:-}"
+      printf 'REALITY_PORT=%q\n' "${REALITY_PORT:-}"
+      printf 'XHTTP_TLS_PORT=%q\n' "${XHTTP_TLS_PORT:-}"
+      printf 'WS_PORT=%q\n' "${WS_PORT:-}"
+      printf 'GRPC_PORT=%q\n' "${GRPC_PORT:-}"
+      printf 'FINGERPRINT=%q\n' "${FINGERPRINT:-}"
+      printf 'GRPC_SERVICE=%q\n' "${GRPC_SERVICE:-}"
+      printf 'XHTTP_MODE=%q\n' "${XHTTP_MODE:-}"
+      printf 'REALITY_PUBLIC_KEY=%q\n' "${REALITY_PUBLIC_KEY:-}"
+      printf 'REALITY_SHORT_ID=%q\n' "${REALITY_SHORT_ID:-}"
+      printf 'REALITY_SNI=%q\n' "${REALITY_SNI:-}"
+    )
+  } > "$out/route-02.env" || die "Не удалось сформировать ${out}/route-02.env"
+  chmod 600 "$out/route-02.env"
 
   {
     printf '# Этап 1 -> этап 2: данные основного сервера route-02\n'
@@ -297,13 +365,25 @@ EOF
   } > "$out/route-02-info.txt" || die "Не удалось записать ${out}/route-02-info.txt"
   chmod 600 "$out/route-02-info.txt"
 
+  # Краткая сводка сразу на экран (VLESS_UUID и path нужны для следующего этапа).
+  (
+    set +u
+    # shellcheck disable=SC1090
+    . "$state_file"
+    printf '\n  Параметры основного сервера (route-02):\n'
+    printf '    VLESS_UUID: %s\n' "${VLESS_UUID:-}"
+    printf '    VLESS_PATH (WS/XHTTP path): %s\n' "${VLESS_PATH:-}"
+    printf '    WS_PORT: %s\n' "${WS_PORT:-}"
+    printf '    GRPC_SERVICE: %s\n' "${GRPC_SERVICE:-}"
+    printf '    XHTTP_MODE: %s\n' "${XHTTP_MODE:-}"
+    printf '    VISION_PORT: %s / REALITY_PORT: %s / XHTTP_TLS_PORT: %s\n' \
+      "${VISION_PORT:-}" "${REALITY_PORT:-}" "${XHTTP_TLS_PORT:-}"
+  )
+
   ok "Этап 1 завершён"
   printf '\n  Handoff основного сервера: %s\n' "$out"
   printf '  State для этапа 2:         %s/route-02.env\n' "$out"
   printf '  Сводка:                    %s/route-02-info.txt\n' "$out"
-  if [[ -n "$cdir" ]]; then
-    printf '  Клиентские файлы:          %s/client\n' "$out"
-  fi
   printf '\n  Скопируйте каталог route-02 на route-01, например:\n'
   printf '    scp -r %s/route-02 root@<route-01>:%s/\n' "$HANDOFF_ROOT" "$HANDOFF_ROOT"
   printf '  (или через incus file pull/push — главное, чтобы на route-01 лежал\n'
@@ -361,11 +441,12 @@ EOF
   info "Режим route-01: ${ROUTE_MODE}"
 
   local -a args=()
-  local arg has_upstream_state=0 has_external=0 has_no_ssl=0
+  local arg has_upstream_state=0 has_external=0 has_no_external=0 has_no_ssl=0
   for arg in "${EXTRA_ARGS[@]}"; do
     case "$arg" in
       --upstream-state|--upstream-state=*) has_upstream_state=1 ;;
       --external-tls|--behind-nginx|--external-tls=*) has_external=1 ;;
+      --no-external-tls) has_no_external=1 ;;
       --no-ssl|--no-tls-install) has_no_ssl=1 ;;
     esac
   done
@@ -381,6 +462,9 @@ EOF
   fi
 
   if [[ "$ROUTE_MODE" == "external" ]]; then
+    if (( has_no_external == 1 )); then
+      die "--route-mode external несовместим с --no-external-tls"
+    fi
     if (( has_external == 0 )); then args+=(--external-tls); fi
   else
     if (( has_external == 1 )); then
@@ -395,6 +479,10 @@ EOF
   if ! bash "$WORK_DIR/ma-proxy-route-installer.sh" "${args[@]}"; then
     die "Этап 2: ma-proxy-route-installer.sh завершился с ошибкой"
   fi
+  if is_child_dry_run; then
+    info "--dry-run: handoff route-01 не создаётся."
+    return 0
+  fi
 
   local state_file="/etc/ma-proxy-route-installer/state.env"
   [[ -f "$state_file" ]] || die "Не найден ${state_file} после установки route-01"
@@ -402,8 +490,6 @@ EOF
   local out="${HANDOFF_ROOT}/route-01"
   mkdir -p "$out" || die "Не удалось создать ${out}"
   chmod 700 "$HANDOFF_ROOT" "$out" 2>/dev/null || true
-  cp -f "$state_file" "$out/route-01-state.env" || die "Не удалось скопировать route state"
-  chmod 600 "$out/route-01-state.env"
 
   rm -rf "$out/client"
   if [[ -d /root/ma-proxy-route-client ]]; then
@@ -418,7 +504,11 @@ EOF
   fi
 
   local inner_ip=""
-  inner_ip=$(hostname -I 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i ~ /^[0-9]+\./) {print $i; exit}}' || true)
+  if [[ -n "$INNER_IP" ]]; then
+    inner_ip="$INNER_IP"
+  else
+    inner_ip=$(hostname -I 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i ~ /^[0-9]+\./) {print $i; exit}}' || true)
+  fi
 
   {
     printf '# Этап 2 -> этап 3: handoff route-01\n'
@@ -447,9 +537,10 @@ EOF
           grpc) pv="$GRPC_PORT" ;;
           *) continue ;;
         esac
-        [[ -n "$pv" ]] && ports+="${pv} "
+        [[ -n "$pv" ]] && ports+="${pv},"
       done
-      printf 'ROUTE_ENTRY_PORTS=%q\n' "${ports% }"
+      ports="${ports%,}"
+      printf 'ROUTE_ENTRY_PORTS=%q\n' "$ports"
     )
     printf 'ROUTE_INNER_IP=%q\n' "$inner_ip"
     printf 'ROUTE_MODE=%q\n' "$ROUTE_MODE"
@@ -516,13 +607,21 @@ stage3() {
     if [[ "${ROUTE_EXTERNAL_TLS:-0}" == "1" ]]; then mode="external"; else mode="stream"; fi
   fi
   info "Режим этапа 3: ${mode}"
+  if [[ "$mode" == "external" && "${ROUTE_EXTERNAL_TLS:-0}" != "1" ]]; then
+    die "--proxy-mode external требует route-01 в режиме external TLS (в handoff ROUTE_EXTERNAL_TLS=${ROUTE_EXTERNAL_TLS:-0}). Используйте --proxy-mode stream или переустановите route-01 с --route-mode external."
+  fi
+  if [[ "$mode" == "stream" && "${ROUTE_EXTERNAL_TLS:-0}" == "1" ]]; then
+    die "--proxy-mode stream несовместим с route-01 в режиме external TLS (внутри route-01 нет локального сертификата). Используйте --proxy-mode external."
+  fi
+
+  local inner_ip="${INNER_IP:-${ROUTE_INNER_IP:-}}"
   printf '  Домен route-01: %s\n' "${ROUTE_DOMAIN:-}"
-  printf '  Внутренний IP:  %s\n' "${ROUTE_INNER_IP:-}"
+  printf '  Внутренний IP:  %s\n' "$inner_ip"
   printf '  Входные протоколы: %s\n' "${ROUTE_INSTALLED:-}"
 
   local -a args=(--mode vpn)
   [[ -n "${ROUTE_DOMAIN:-}" ]] && args+=(--domain "$ROUTE_DOMAIN")
-  [[ -n "${ROUTE_INNER_IP:-}" ]] && args+=(--inner-ip "$ROUTE_INNER_IP")
+  [[ -n "$inner_ip" ]] && args+=(--inner-ip "$inner_ip")
 
   if [[ "$mode" == "external" ]]; then
     if [[ -f "${handoff}/nginx-external-tls.env" ]]; then
@@ -533,39 +632,73 @@ stage3() {
     args+=(--ports none --no-udp)
   else
     local entry_ports="${ROUTE_ENTRY_PORTS:-}"
-    args+=(--ports "${entry_ports:-none}")
-    if [[ " ${entry_ports} " == *" 443 "* ]]; then
-      args+=(--no-http --no-subscription)
-    fi
+    local stream_ports="" p
+    for p in ${entry_ports//,/ }; do
+      [[ -n "$p" ]] || continue
+      if [[ "$p" == "443" ]]; then
+        warn "Порт 443 зарезервирован под HTTPS самого nginx-прокси и не может быть L4-stream в route-01; пропускаю его (протокол на 443 не пробрасывается)."
+        continue
+      fi
+      stream_ports+="${p},"
+    done
+    stream_ports="${stream_ports%,}"
+    args+=(--ports "${stream_ports:-none}")
     args+=(--no-udp)
   fi
   args+=("${EXTRA_ARGS[@]}")
-  # Убираем возможный дубликат --mode: последний в EXTRA_ARGS перекроет первый,
-  # но если пользователь передал --mode site — это его осознанный выбор.
+
+  # Готовый ключ для импорта проверяем ДО изменения nginx.
+  local client_src="${handoff}/client"
+  if ! is_child_dry_run; then
+    [[ -d "$client_src" ]] || die "В ${handoff} нет каталога client с готовым ключом. Скопируйте клиентские файлы route-01 вместе с handoff."
+    local _c _key=""
+    for _c in "$client_src"/vless-*.txt "$client_src"/*.txt "$client_src"/*.json; do
+      [[ -f "$_c" ]] || continue
+      _key="$_c"; break
+    done
+    [[ -n "$_key" ]] || die "В ${client_src} нет готовой ссылки/ключа для импорта (ожидались vless-*.txt / *.json)."
+  fi
 
   if ! bash "$WORK_DIR/ma-proxy-nginx-front.sh" "${args[@]}"; then
     die "Этап 3: ma-proxy-nginx-front.sh завершился с ошибкой"
   fi
-
-  local client_src="${handoff}/client"
-  if [[ -d "$client_src" ]]; then
-    mkdir -p "$PROXY_CLIENT_DIR" || die "Не удалось создать ${PROXY_CLIENT_DIR}"
-    cp -a "$client_src"/. "$PROXY_CLIENT_DIR"/ || die "Не удалось скопировать клиентские файлы в ${PROXY_CLIENT_DIR}"
-    chmod 700 "$PROXY_CLIENT_DIR" 2>/dev/null || true
-    chmod 600 "$PROXY_CLIENT_DIR"/* 2>/dev/null || true
-    ok "Клиентские файлы скопированы в ${PROXY_CLIENT_DIR}"
-    if [[ -f "${PROXY_CLIENT_DIR}/vless-ws-tls.txt" ]]; then
-      ok "Готовый ключ для импорта: ${PROXY_CLIENT_DIR}/vless-ws-tls.txt"
-    fi
-    printf '  Список файлов:\n'
-    ls -1 "$PROXY_CLIENT_DIR" 2>/dev/null | sed 's/^/    /' || true
-  else
-    warn "В ${handoff} нет каталога client — ключи останутся на route-01"
+  if is_child_dry_run; then
+    info "--dry-run: nginx не изменялся, клиентские файлы не копируются."
+    return 0
   fi
+
+  validate_managed_dir "$PROXY_CLIENT_DIR" || die "Некорректный --proxy-client-dir: ${PROXY_CLIENT_DIR}"
+  rm -rf "$PROXY_CLIENT_DIR" || die "Не удалось очистить ${PROXY_CLIENT_DIR}"
+  mkdir -p "$PROXY_CLIENT_DIR" || die "Не удалось создать ${PROXY_CLIENT_DIR}"
+  cp -a "$client_src"/. "$PROXY_CLIENT_DIR"/ || die "Не удалось скопировать клиентские файлы в ${PROXY_CLIENT_DIR}"
+  find "$PROXY_CLIENT_DIR" -type d -exec chmod 700 {} + 2>/dev/null || true
+  find "$PROXY_CLIENT_DIR" -type f -exec chmod 600 {} + 2>/dev/null || true
+  ok "Клиентские файлы скопированы в ${PROXY_CLIENT_DIR}"
+
+  local key_name=""
+  local installed_lc="${ROUTE_INSTALLED:-}"
+  if [[ "$installed_lc" == *ws* ]]; then key_name="vless-ws-tls.txt"
+  elif [[ "$installed_lc" == *grpc* ]]; then key_name="vless-grpc-tls.txt"
+  elif [[ "$installed_lc" == *xhttp* ]]; then key_name="vless-xhttp-tls.txt"
+  fi
+  local copied_key=""
+  if [[ -n "$key_name" && -f "${PROXY_CLIENT_DIR}/${key_name}" ]]; then
+    copied_key="${PROXY_CLIENT_DIR}/${key_name}"
+  else
+    for _c in "$PROXY_CLIENT_DIR"/vless-*.txt "$PROXY_CLIENT_DIR"/*.txt; do
+      [[ -f "$_c" ]] || continue
+      copied_key="$_c"; break
+    done
+  fi
+  [[ -n "$copied_key" ]] || die "После копирования в ${PROXY_CLIENT_DIR} не найден готовый ключ (vless-*.txt)."
+  ok "Готовый ключ для импорта: ${copied_key}"
+
+  printf '  Список файлов:\n'
+  ls -1 "$PROXY_CLIENT_DIR" 2>/dev/null | sed 's/^/    /' || true
 
   ok "Этап 3 завершён"
   printf '\n  Проверьте nginx: sudo nginx -t && sudo systemctl reload nginx\n'
-  printf '  Ключ для приложения: %s/vless-ws-tls.txt (или другой протокол из client/)\n' "$PROXY_CLIENT_DIR"
+  printf '  Ключ для приложения: %s\n' "$copied_key"
   printf '  Если приложение уже настроено на старый путь — импортируйте свежую ссылку.\n\n'
 }
 
@@ -573,6 +706,16 @@ main() {
   parse_args "$@"
   choose_stage
   extract_payloads
+  if is_child_help_mode; then
+    local rc=0
+    case "$STAGE" in
+      1) bash "$WORK_DIR/ma-proxy-installer.sh" "${EXTRA_ARGS[@]}" || rc=$? ;;
+      2) bash "$WORK_DIR/ma-proxy-route-installer.sh" "${EXTRA_ARGS[@]}" || rc=$? ;;
+      3) bash "$WORK_DIR/ma-proxy-nginx-front.sh" "${EXTRA_ARGS[@]}" || rc=$? ;;
+      *) die "Неизвестный этап: ${STAGE}" ;;
+    esac
+    exit "$rc"
+  fi
   case "$STAGE" in
     1) stage1 ;;
     2) stage2 ;;

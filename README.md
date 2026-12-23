@@ -63,9 +63,10 @@ sudo bash ma-proxy-bridge-installer.sh --stage 1 \
 После установки создаётся:
 
 ```text
-/root/ma-proxy-handoff/route-02/route-02.env       state.env основного сервера (600)
+/root/ma-proxy-handoff/route-02/route-02.env       отфильтрованный state (600):
+/root/ma-proxy-handoff/route-02/                   только upstream-поля, без
+                                                   приватных ключей/паролей
 /root/ma-proxy-handoff/route-02/route-02-info.txt  VLESS_UUID, VLESS_PATH, порты, ключи
-/root/ma-proxy-handoff/route-02/client/            клиентские файлы (если есть)
 ```
 
 В `route-02-info.txt` сразу есть `VLESS_UUID`, `VLESS_PATH` (path WS/XHTTP для
@@ -134,7 +135,8 @@ sudo bash ma-proxy-bridge-installer.sh --stage 3 \
 - `external` — nginx терминирует TLS и проксирует WebSocket/gRPC/XHTTP в
   route-01 по HTTP; используется для входов, установленных с `--external-tls`;
 - `stream` — nginx пробрасывает порты как L4 stream в route-01, где должен быть
-  собственный TLS-сертификат (режим для TLS-входов route-01).
+  собственный TLS-сертификат (режим для TLS-входов route-01). Порт `443`
+  зарезервирован под HTTPS самого nginx-прокси и в stream не пробрасывается.
 
 После настройки nginx клиентские файлы из handoff копируются в
 `/root/ma-proxy-client` (можно изменить `--proxy-client-dir`), поэтому ключ для
@@ -146,9 +148,11 @@ sudo bash ma-proxy-bridge-installer.sh --stage 3 \
 /root/ma-proxy-client/vless-xhttp-tls.txt
 ```
 
-`route-02.env`, `route-01.env` и клиентские файлы содержат секреты — каталог
-`/root/ma-proxy-handoff` и файлы создаются с правами только для root (`600/700`).
-Не публикуйте их.
+`route-02.env` — отфильтрованный state: содержит только `VLESS_UUID`,
+`VLESS_PATH`, порты, fingerprint, gRPC/XHTTP/Reality-параметры, но **не**
+приватный `REALITY_PRIVATE_KEY` и пароли других протоколов. `route-01.env` и
+клиентские файлы содержат секреты — каталог `/root/ma-proxy-handoff` и файлы
+создаются с правами только для root (`600/700`). Не публикуйте их.
 
 Дополнительные аргументы передаются дочернему скрипту этапа как есть:
 `--yes`, `--protocols`, `--domain`, `--ports`, `--http-port`,
