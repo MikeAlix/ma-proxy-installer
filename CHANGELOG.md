@@ -8,6 +8,9 @@
   домен и protocol-specific поля (REALITY pbk/sid, XHTTP/WS path,
   gRPC serviceName). Поведение при передаче флагов/`--yes` и
   `--apply-only` сохранено неинтерактивным.
+- В подсказках для `VLESS_UUID` добавлено уточнение, что UUID нужно брать
+  на основном (зарубежном) сервере командой
+  `sudo grep '^VLESS_UUID=' /etc/ma-proxy-installer/state.env`.
 - Добавлен выбор установки SSL: интерактивный вопрос, `--no-ssl` (SSL уже
   на внешнем proxy-контейнере; используются файлы из
   `/etc/ma-proxy-route-installer/tls/` или `--tls-cert`/`--tls-key`,

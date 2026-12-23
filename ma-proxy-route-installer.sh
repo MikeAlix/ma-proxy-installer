@@ -27,7 +27,7 @@
 set -Eeuo pipefail
 umask 077
 
-ROUTE_VERSION="1.4.0"
+ROUTE_VERSION="1.4.1"
 
 # ------------------------------ вывод ----------------------------------------
 if [[ -t 1 ]]; then
@@ -1709,7 +1709,7 @@ route_load_config() {
       route_ask "Upstream порт" "$(upstream_default_port "$UPSTREAM_PROTOCOL")" UPSTREAM_PORT
     fi
     if [[ -z "$UPSTREAM_UUID" ]]; then
-      route_ask_required "VLESS_UUID основного сервера" "" UPSTREAM_UUID
+      route_ask_required "VLESS_UUID основного сервера (взять на основном (зарубежном) сервере: sudo grep '^VLESS_UUID=' /etc/ma-proxy-installer/state.env)" "" UPSTREAM_UUID
     fi
     if [[ -z "$UPSTREAM_SNI" ]]; then
       if [[ "$UPSTREAM_PROTOCOL" == "reality" ]]; then
@@ -1787,7 +1787,7 @@ route_load_config() {
     validate_domain_name "$UPSTREAM_SNI" || die "Некорректный --upstream-sni: ${UPSTREAM_SNI}"
   fi
   [[ -n "$UPSTREAM_FP" ]] || UPSTREAM_FP="firefox"
-  [[ -n "$UPSTREAM_UUID" ]] || die "Нужен --upstream-uuid (VLESS_UUID основного сервера) или --upstream-state <state.env>"
+  [[ -n "$UPSTREAM_UUID" ]] || die "Нужен --upstream-uuid (VLESS_UUID основного сервера) или --upstream-state <state.env>. Взять его нужно на основном (зарубежном) сервере: sudo grep '^VLESS_UUID=' /etc/ma-proxy-installer/state.env"
   [[ "$UPSTREAM_UUID" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] \
     || die "VLESS_UUID основного сервера выглядит некорректно: $UPSTREAM_UUID"
 
