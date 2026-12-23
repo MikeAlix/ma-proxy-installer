@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.4.0 — 2026-12-23
+
+- Route-установщик: добавлен выбор upstream-протокола
+  `--upstream-protocol vision|reality|xhttp|ws|grpc`.
+  - `vision` — VLESS+TLS+Vision (по умолчанию, порт 8445);
+  - `reality` — VLESS+REALITY+Vision (8446; публичный ключ, shortId, SNI);
+  - `xhttp` — VLESS+TLS+XHTTP (8448; path, mode);
+  - `ws` — VLESS+TLS+WebSocket (8451; path);
+  - `grpc` — VLESS+TLS+gRPC (8452; serviceName).
+- `--upstream-state` читает параметры всех этих inbound-протоколов из
+  `state.env` основного сервера; явные `--upstream-*` флаги имеют приоритет.
+  Параметры upstream сохраняются в `route.env`; при смене типа upstream
+  protocol-specific поля, не заданные явно, сбрасываются на значения по
+  умолчанию.
+- Xray-конфиг route-узла поддерживает современный «плоский» VLESS outbound
+  (Xray 26.12+) с автоматическим fallback на `settings.vnext` для старых
+  версий Xray.
+
 ## 1.3.1 — 2026-12-22
 
 - `ma-proxy-installer.sh` можно подключать как библиотеку (защита запуска

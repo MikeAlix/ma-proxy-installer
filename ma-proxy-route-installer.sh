@@ -5,7 +5,8 @@
 #
 #  Назначение: принимать трафик от клиентов на этом узле и маршрутизировать
 #  его: российские домены/IP — напрямую (direct, через IP этого узла),
-#  остальное — на зарубежный основной сервер по VLESS+TLS+Vision.
+#  остальное — на зарубежный основной сервер по выбранному upstream-протоколу
+#  (VLESS+TLS+Vision, VLESS+REALITY+Vision, VLESS+TLS+XHTTP/WS/gRPC).
 #
 #  Скрипт самодостаточен и не требует основного ma-proxy-installer.sh.
 #  Он НЕ устанавливает SSH, не настраивает firewall/UFW/nftables, не меняет
@@ -26,7 +27,7 @@
 set -Eeuo pipefail
 umask 077
 
-ROUTE_VERSION="1.1.0"
+ROUTE_VERSION="1.2.0"
 
 # ------------------------------ вывод ----------------------------------------
 if [[ -t 1 ]]; then
@@ -95,19 +96,35 @@ BIND_ADDR="0.0.0.0"
 BIND_HOST="0.0.0.0"
 
 # Параметры upstream (сохраняются в route.env).
+UPSTREAM_PROTOCOL="vision"
 UPSTREAM_HOST=""
 UPSTREAM_PORT=""
 UPSTREAM_UUID=""
 UPSTREAM_FLOW="xtls-rprx-vision"
 UPSTREAM_SNI=""
 UPSTREAM_FP="firefox"
+UPSTREAM_PUBLIC_KEY=""
+UPSTREAM_SHORT_ID=""
+UPSTREAM_PATH=""
+UPSTREAM_XHTTP_MODE=""
+UPSTREAM_SERVICE_NAME=""
+UPSTREAM_HOST_HEADER=""
+UPSTREAM_SPIDER_X="/"
 UPSTREAM_STATE_ARG=""
+UPSTREAM_PROTOCOL_ARG=""
 UPSTREAM_HOST_ARG=""
 UPSTREAM_PORT_ARG=""
 UPSTREAM_UUID_ARG=""
 UPSTREAM_FLOW_ARG=""
 UPSTREAM_SNI_ARG=""
 UPSTREAM_FP_ARG=""
+UPSTREAM_PUBLIC_KEY_ARG=""
+UPSTREAM_SHORT_ID_ARG=""
+UPSTREAM_PATH_ARG=""
+UPSTREAM_XHTTP_MODE_ARG=""
+UPSTREAM_SERVICE_NAME_ARG=""
+UPSTREAM_HOST_HEADER_ARG=""
+UPSTREAM_SPIDER_X_ARG=""
 
 # ------------------------------ порты -----------------------------------------
 PORT_VARS=(VISION_PORT REALITY_PORT XHTTP_TLS_PORT WS_PORT GRPC_PORT NGINX_HTTP_PORT)
@@ -174,6 +191,36 @@ route_proto_port() {
     ws) echo "$WS_PORT" ;;
     grpc) echo "$GRPC_PORT" ;;
     *) return 1 ;;
+  esac
+}
+
+upstream_default_port() {
+  case "$1" in
+    vision) echo "8445" ;;
+    reality) echo "8446" ;;
+    xhttp) echo "8448" ;;
+    ws) echo "8451" ;;
+    grpc) echo "8452" ;;
+    *) return 1 ;;
+  esac
+}
+
+upstream_default_flow() {
+  case "$1" in
+    vision|reality) echo "xtls-rprx-vision" ;;
+    xhttp|ws|grpc) echo "" ;;
+    *) return 1 ;;
+  esac
+}
+
+upstream_proto_label() {
+  case "$1" in
+    vision) echo "VLESS+TLS+Vision" ;;
+    reality) echo "VLESS+REALITY+Vision" ;;
+    xhttp) echo "VLESS+TLS+XHTTP" ;;
+    ws) echo "VLESS+TLS+WebSocket" ;;
+    grpc) echo "VLESS+TLS+gRPC" ;;
+    *) echo "$1" ;;
   esac
 }
 
@@ -1169,16 +1216,30 @@ save_state() {
 }
 
 route_load_route_state() {
+  local had_flow=0
   if [[ -f "$ROUTE_STATE" ]]; then
+    if grep -q '^UPSTREAM_FLOW=' "$ROUTE_STATE" 2>/dev/null; then had_flow=1; fi
     # shellcheck disable=SC1090
     . "$ROUTE_STATE"
   fi
+  UPSTREAM_PROTOCOL="${UPSTREAM_PROTOCOL:-vision}"
   UPSTREAM_HOST="${UPSTREAM_HOST:-}"
   UPSTREAM_PORT="${UPSTREAM_PORT:-}"
   UPSTREAM_UUID="${UPSTREAM_UUID:-}"
-  UPSTREAM_FLOW="${UPSTREAM_FLOW-xtls-rprx-vision}"
+  if [[ "$had_flow" == "0" && ! -f "$ROUTE_STATE" ]]; then
+    UPSTREAM_FLOW="$(upstream_default_flow "$UPSTREAM_PROTOCOL")"
+  elif [[ "$had_flow" == "0" ]]; then
+    UPSTREAM_FLOW="$(upstream_default_flow "$UPSTREAM_PROTOCOL")"
+  fi
   UPSTREAM_SNI="${UPSTREAM_SNI:-}"
   UPSTREAM_FP="${UPSTREAM_FP:-firefox}"
+  UPSTREAM_PUBLIC_KEY="${UPSTREAM_PUBLIC_KEY:-}"
+  UPSTREAM_SHORT_ID="${UPSTREAM_SHORT_ID:-}"
+  UPSTREAM_PATH="${UPSTREAM_PATH:-}"
+  UPSTREAM_XHTTP_MODE="${UPSTREAM_XHTTP_MODE:-auto}"
+  UPSTREAM_SERVICE_NAME="${UPSTREAM_SERVICE_NAME:-}"
+  UPSTREAM_HOST_HEADER="${UPSTREAM_HOST_HEADER:-}"
+  UPSTREAM_SPIDER_X="${UPSTREAM_SPIDER_X:-/}"
 }
 
 save_route_state() {
@@ -1186,12 +1247,20 @@ save_route_state() {
   local tmp
   tmp=$(mktemp "${STATE_DIR}/.route.XXXXXX") || die "Не удалось создать временный файл route.env"
   {
+    printf 'UPSTREAM_PROTOCOL=%q\n' "$UPSTREAM_PROTOCOL"
     printf 'UPSTREAM_HOST=%q\n' "$UPSTREAM_HOST"
     printf 'UPSTREAM_PORT=%q\n' "$UPSTREAM_PORT"
     printf 'UPSTREAM_UUID=%q\n' "$UPSTREAM_UUID"
     printf 'UPSTREAM_FLOW=%q\n' "$UPSTREAM_FLOW"
     printf 'UPSTREAM_SNI=%q\n' "$UPSTREAM_SNI"
     printf 'UPSTREAM_FP=%q\n' "$UPSTREAM_FP"
+    printf 'UPSTREAM_PUBLIC_KEY=%q\n' "$UPSTREAM_PUBLIC_KEY"
+    printf 'UPSTREAM_SHORT_ID=%q\n' "$UPSTREAM_SHORT_ID"
+    printf 'UPSTREAM_PATH=%q\n' "$UPSTREAM_PATH"
+    printf 'UPSTREAM_XHTTP_MODE=%q\n' "$UPSTREAM_XHTTP_MODE"
+    printf 'UPSTREAM_SERVICE_NAME=%q\n' "$UPSTREAM_SERVICE_NAME"
+    printf 'UPSTREAM_HOST_HEADER=%q\n' "$UPSTREAM_HOST_HEADER"
+    printf 'UPSTREAM_SPIDER_X=%q\n' "$UPSTREAM_SPIDER_X"
   } > "$tmp"
   chmod 600 "$tmp"
   mv -f "$tmp" "$ROUTE_STATE"
@@ -1202,17 +1271,33 @@ route_read_upstream_state() {
   local -a vals=()
   [[ -f "$f" ]] || die "Нет файла состояния основного сервера: $f"
   mapfile -t vals < <(
-    unset DOMAIN PUBLIC_IP VISION_PORT FINGERPRINT VLESS_UUID
+    unset DOMAIN PUBLIC_IP VISION_PORT REALITY_PORT XHTTP_TLS_PORT WS_PORT GRPC_PORT \
+      FINGERPRINT VLESS_UUID VLESS_PATH GRPC_SERVICE XHTTP_MODE \
+      REALITY_PUBLIC_KEY REALITY_SHORT_ID REALITY_SNI
     set +u
     # shellcheck disable=SC1090
     . "$f" >/dev/null 2>&1 || true
-    printf '%s\n' "${DOMAIN:-}" "${PUBLIC_IP:-}" "${VISION_PORT:-}" "${FINGERPRINT:-}" "${VLESS_UUID:-}"
+    printf '%s\n' \
+      "${DOMAIN:-}" "${PUBLIC_IP:-}" \
+      "${VISION_PORT:-}" "${REALITY_PORT:-}" "${XHTTP_TLS_PORT:-}" "${WS_PORT:-}" "${GRPC_PORT:-}" \
+      "${FINGERPRINT:-}" "${VLESS_UUID:-}" "${VLESS_PATH:-}" "${GRPC_SERVICE:-}" "${XHTTP_MODE:-}" \
+      "${REALITY_PUBLIC_KEY:-}" "${REALITY_SHORT_ID:-}" "${REALITY_SNI:-}"
   )
   UPS_DOMAIN="${vals[0]:-}"
   UPS_IP="${vals[1]:-}"
-  UPS_PORT="${vals[2]:-}"
-  UPS_FP="${vals[3]:-}"
-  UPS_UUID="${vals[4]:-}"
+  UPS_PORT_VISION="${vals[2]:-}"
+  UPS_PORT_REALITY="${vals[3]:-}"
+  UPS_PORT_XHTTP="${vals[4]:-}"
+  UPS_PORT_WS="${vals[5]:-}"
+  UPS_PORT_GRPC="${vals[6]:-}"
+  UPS_FP="${vals[7]:-}"
+  UPS_UUID="${vals[8]:-}"
+  UPS_VLESS_PATH="${vals[9]:-}"
+  UPS_GRPC_SERVICE="${vals[10]:-}"
+  UPS_XHTTP_MODE="${vals[11]:-}"
+  UPS_REALITY_PUBLIC_KEY="${vals[12]:-}"
+  UPS_REALITY_SHORT_ID="${vals[13]:-}"
+  UPS_REALITY_SNI="${vals[14]:-}"
 }
 
 ensure_route_secrets() {
@@ -1239,15 +1324,24 @@ ma-proxy-route-installer.sh — автономный установщик вхо
   --listen-port <n>         Порт входа Vision (по умолчанию 443; остальные порты
                             задаются REALITY_PORT/XHTTP_TLS_PORT/WS_PORT/GRPC_PORT)
   --reality-sni <host>      SNI/dest для REALITY (по умолчанию www.microsoft.com)
+  --upstream-protocol <p>   Тип upstream: vision (по умолчанию), reality, xhttp, ws, grpc
   --upstream-host <h>       Адрес зарубежного основного сервера
-  --upstream-port <n>       Порт VLESS+TLS+Vision на основном сервере (по умолчанию 8445)
+  --upstream-port <n>       Порт upstream (по умолчанию: vision 8445, reality 8446,
+                            xhttp 8448, ws 8451, grpc 8452)
   --upstream-uuid <uuid>    VLESS_UUID основного сервера
-  --upstream-state <file>   state.env основного сервера (DOMAIN/PUBLIC_IP/VISION_PORT/
-                            FINGERPRINT/VLESS_UUID; явные флаги имеют приоритет)
+  --upstream-state <file>   state.env основного сервера (домен/IP, порт, UUID, fingerprint
+                            и параметры выбранного upstream-протокола; явные флаги приоритетнее)
   --upstream-flow <f>       flow VLESS на основном сервере (по умолчанию xtls-rprx-vision;
                             "none" — без flow)
-  --upstream-sni <h>        SNI/TLS serverName основного сервера (по умолчанию = host)
+  --upstream-sni <h>        SNI/TLS serverName (или REALITY serverName); по умолчанию host
   --upstream-fp <fp>        fingerprint TLS к основному серверу (по умолчанию firefox)
+  --upstream-public-key <k> Публичный ключ REALITY (pbk) для upstream reality
+  --upstream-short-id <id>  shortId REALITY (sid) для upstream reality
+  --upstream-spider-x <p>   spiderX для upstream reality (по умолчанию /)
+  --upstream-path <p>       path для upstream xhttp/ws (например /abc123)
+  --upstream-xhttp-mode <m> mode XHTTP (auto/packet-up/stream-up; по умолчанию auto)
+  --upstream-service-name <s> serviceName для upstream grpc
+  --upstream-host-header <h> Host/HTTP-заголовок для xhttp/ws (по умолчанию = SNI)
   --apply-only              Не устанавливать/не менять TLS и Xray: только
                             переприменить маршрутизацию и клиентские файлы
   --subscription            Опубликовать локальную подписку по HTTPS (nginx)
@@ -1302,6 +1396,22 @@ parse_route_args() {
       --upstream-fp=*)     UPSTREAM_FP_ARG="${1#*=}"; shift ;;
       --upstream-state)    [[ $# -ge 2 ]] || die "--upstream-state требует значение"; UPSTREAM_STATE_ARG="$2"; shift 2 ;;
       --upstream-state=*)  UPSTREAM_STATE_ARG="${1#*=}"; shift ;;
+      --upstream-protocol) [[ $# -ge 2 ]] || die "--upstream-protocol требует значение"; UPSTREAM_PROTOCOL_ARG="$2"; shift 2 ;;
+      --upstream-protocol=*) UPSTREAM_PROTOCOL_ARG="${1#*=}"; shift ;;
+      --upstream-public-key) [[ $# -ge 2 ]] || die "--upstream-public-key требует значение"; UPSTREAM_PUBLIC_KEY_ARG="$2"; shift 2 ;;
+      --upstream-public-key=*) UPSTREAM_PUBLIC_KEY_ARG="${1#*=}"; shift ;;
+      --upstream-short-id) [[ $# -ge 2 ]] || die "--upstream-short-id требует значение"; UPSTREAM_SHORT_ID_ARG="$2"; shift 2 ;;
+      --upstream-short-id=*) UPSTREAM_SHORT_ID_ARG="${1#*=}"; shift ;;
+      --upstream-spider-x) [[ $# -ge 2 ]] || die "--upstream-spider-x требует значение"; UPSTREAM_SPIDER_X_ARG="$2"; shift 2 ;;
+      --upstream-spider-x=*) UPSTREAM_SPIDER_X_ARG="${1#*=}"; shift ;;
+      --upstream-path)     [[ $# -ge 2 ]] || die "--upstream-path требует значение"; UPSTREAM_PATH_ARG="$2"; shift 2 ;;
+      --upstream-path=*)   UPSTREAM_PATH_ARG="${1#*=}"; shift ;;
+      --upstream-xhttp-mode) [[ $# -ge 2 ]] || die "--upstream-xhttp-mode требует значение"; UPSTREAM_XHTTP_MODE_ARG="$2"; shift 2 ;;
+      --upstream-xhttp-mode=*) UPSTREAM_XHTTP_MODE_ARG="${1#*=}"; shift ;;
+      --upstream-service-name) [[ $# -ge 2 ]] || die "--upstream-service-name требует значение"; UPSTREAM_SERVICE_NAME_ARG="$2"; shift 2 ;;
+      --upstream-service-name=*) UPSTREAM_SERVICE_NAME_ARG="${1#*=}"; shift ;;
+      --upstream-host-header) [[ $# -ge 2 ]] || die "--upstream-host-header требует значение"; UPSTREAM_HOST_HEADER_ARG="$2"; shift 2 ;;
+      --upstream-host-header=*) UPSTREAM_HOST_HEADER_ARG="${1#*=}"; shift ;;
       --apply-only)        APPLY_ONLY=1; shift ;;
       --subscription)      PUBLISH_SUBSCRIPTION=1; shift ;;
       --subscription-only) SUBSCRIPTION_ONLY=1; PUBLISH_SUBSCRIPTION=1; shift ;;
@@ -1428,27 +1538,70 @@ route_load_config() {
   load_state
   route_load_route_state
 
+  local saved_proto="$UPSTREAM_PROTOCOL"
+  local reset_flow=0 flow_explicit=0 ups_port="" ups_sni=""
   if [[ -n "$DOMAIN_ARG" ]]; then DOMAIN="$DOMAIN_ARG"; fi
   if [[ -n "$EMAIL_ARG" ]]; then EMAIL="$EMAIL_ARG"; fi
   if [[ -n "$REALITY_SNI_ARG" ]]; then REALITY_SNI="$REALITY_SNI_ARG"; fi
+
+  if [[ -n "$UPSTREAM_PROTOCOL_ARG" ]]; then UPSTREAM_PROTOCOL="$UPSTREAM_PROTOCOL_ARG"; fi
+  case "$UPSTREAM_PROTOCOL" in
+    vision|reality|xhttp|ws|grpc) ;;
+    *) die "Неизвестный --upstream-protocol: ${UPSTREAM_PROTOCOL} (доступны: vision reality xhttp ws grpc)" ;;
+  esac
+  # При смене типа upstream сбрасываем сохранённые protocol-specific поля,
+  # которых нет в явных аргументах текущего запуска.
+  if [[ "$UPSTREAM_PROTOCOL" != "$saved_proto" ]]; then
+    reset_flow=1
+    [[ -z "$UPSTREAM_PORT_ARG" ]] && UPSTREAM_PORT=""
+    [[ -z "$UPSTREAM_SNI_ARG" ]] && UPSTREAM_SNI=""
+    [[ -z "$UPSTREAM_FLOW_ARG" ]] && UPSTREAM_FLOW=""
+    [[ -z "$UPSTREAM_PUBLIC_KEY_ARG" ]] && UPSTREAM_PUBLIC_KEY=""
+    [[ -z "$UPSTREAM_SHORT_ID_ARG" ]] && UPSTREAM_SHORT_ID=""
+    [[ -z "$UPSTREAM_PATH_ARG" ]] && UPSTREAM_PATH=""
+    [[ -z "$UPSTREAM_XHTTP_MODE_ARG" ]] && UPSTREAM_XHTTP_MODE=""
+    [[ -z "$UPSTREAM_SERVICE_NAME_ARG" ]] && UPSTREAM_SERVICE_NAME=""
+    [[ -z "$UPSTREAM_HOST_HEADER_ARG" ]] && UPSTREAM_HOST_HEADER=""
+  fi
+
   if [[ -n "$UPSTREAM_HOST_ARG" ]]; then UPSTREAM_HOST="$UPSTREAM_HOST_ARG"; fi
   if [[ -n "$UPSTREAM_PORT_ARG" ]]; then UPSTREAM_PORT="$UPSTREAM_PORT_ARG"; fi
   if [[ -n "$UPSTREAM_UUID_ARG" ]]; then UPSTREAM_UUID="$UPSTREAM_UUID_ARG"; fi
   if [[ -n "$UPSTREAM_FLOW_ARG" ]]; then
+    flow_explicit=1
     if [[ "$UPSTREAM_FLOW_ARG" == "none" ]]; then UPSTREAM_FLOW=""; else UPSTREAM_FLOW="$UPSTREAM_FLOW_ARG"; fi
   fi
   if [[ -n "$UPSTREAM_SNI_ARG" ]]; then UPSTREAM_SNI="$UPSTREAM_SNI_ARG"; fi
   if [[ -n "$UPSTREAM_FP_ARG" ]]; then UPSTREAM_FP="$UPSTREAM_FP_ARG"; fi
+  if [[ -n "$UPSTREAM_PUBLIC_KEY_ARG" ]]; then UPSTREAM_PUBLIC_KEY="$UPSTREAM_PUBLIC_KEY_ARG"; fi
+  if [[ -n "$UPSTREAM_SHORT_ID_ARG" ]]; then UPSTREAM_SHORT_ID="$UPSTREAM_SHORT_ID_ARG"; fi
+  if [[ -n "$UPSTREAM_PATH_ARG" ]]; then UPSTREAM_PATH="$UPSTREAM_PATH_ARG"; fi
+  if [[ -n "$UPSTREAM_XHTTP_MODE_ARG" ]]; then UPSTREAM_XHTTP_MODE="$UPSTREAM_XHTTP_MODE_ARG"; fi
+  if [[ -n "$UPSTREAM_SERVICE_NAME_ARG" ]]; then UPSTREAM_SERVICE_NAME="$UPSTREAM_SERVICE_NAME_ARG"; fi
+  if [[ -n "$UPSTREAM_HOST_HEADER_ARG" ]]; then UPSTREAM_HOST_HEADER="$UPSTREAM_HOST_HEADER_ARG"; fi
+  if [[ -n "$UPSTREAM_SPIDER_X_ARG" ]]; then UPSTREAM_SPIDER_X="$UPSTREAM_SPIDER_X_ARG"; fi
 
   if [[ -n "$UPSTREAM_STATE_ARG" ]]; then
     route_read_upstream_state "$UPSTREAM_STATE_ARG"
+    case "$UPSTREAM_PROTOCOL" in
+      vision)  ups_port="$UPS_PORT_VISION";  ups_sni="$UPS_DOMAIN" ;;
+      reality) ups_port="$UPS_PORT_REALITY"; ups_sni="$UPS_REALITY_SNI" ;;
+      xhttp)   ups_port="$UPS_PORT_XHTTP";   ups_sni="$UPS_DOMAIN" ;;
+      ws)      ups_port="$UPS_PORT_WS";      ups_sni="$UPS_DOMAIN" ;;
+      grpc)    ups_port="$UPS_PORT_GRPC";    ups_sni="$UPS_DOMAIN" ;;
+    esac
     if [[ -z "$UPSTREAM_HOST_ARG" ]]; then
       if [[ -n "$UPS_DOMAIN" ]]; then UPSTREAM_HOST="$UPS_DOMAIN"; elif [[ -n "$UPS_IP" ]]; then UPSTREAM_HOST="$UPS_IP"; fi
     fi
-    if [[ -z "$UPSTREAM_PORT_ARG" && -n "$UPS_PORT" ]]; then UPSTREAM_PORT="$UPS_PORT"; fi
+    if [[ -z "$UPSTREAM_PORT_ARG" && -n "$ups_port" ]]; then UPSTREAM_PORT="$ups_port"; fi
     if [[ -z "$UPSTREAM_UUID_ARG" && -n "$UPS_UUID" ]]; then UPSTREAM_UUID="$UPS_UUID"; fi
     if [[ -z "$UPSTREAM_FP_ARG" && -n "$UPS_FP" ]]; then UPSTREAM_FP="$UPS_FP"; fi
-    if [[ -z "$UPSTREAM_SNI_ARG" ]]; then UPSTREAM_SNI="$UPSTREAM_HOST"; fi
+    if [[ -z "$UPSTREAM_SNI_ARG" ]]; then UPSTREAM_SNI="$ups_sni"; fi
+    if [[ -z "$UPSTREAM_PUBLIC_KEY_ARG" && -n "$UPS_REALITY_PUBLIC_KEY" ]]; then UPSTREAM_PUBLIC_KEY="$UPS_REALITY_PUBLIC_KEY"; fi
+    if [[ -z "$UPSTREAM_SHORT_ID_ARG" && -n "$UPS_REALITY_SHORT_ID" ]]; then UPSTREAM_SHORT_ID="$UPS_REALITY_SHORT_ID"; fi
+    if [[ -z "$UPSTREAM_PATH_ARG" && -n "$UPS_VLESS_PATH" ]]; then UPSTREAM_PATH="$UPS_VLESS_PATH"; fi
+    if [[ -z "$UPSTREAM_XHTTP_MODE_ARG" && -n "$UPS_XHTTP_MODE" ]]; then UPSTREAM_XHTTP_MODE="$UPS_XHTTP_MODE"; fi
+    if [[ -z "$UPSTREAM_SERVICE_NAME_ARG" && -n "$UPS_GRPC_SERVICE" ]]; then UPSTREAM_SERVICE_NAME="$UPS_GRPC_SERVICE"; fi
   fi
 
   select_route_protocols
@@ -1471,15 +1624,51 @@ route_load_config() {
   if [[ -z "$UPSTREAM_HOST" ]]; then
     die "Укажите --upstream-host или --upstream-state основного сервера"
   fi
-  [[ -n "$UPSTREAM_PORT" ]] || UPSTREAM_PORT="8445"
+  [[ -n "$UPSTREAM_PORT" ]] || UPSTREAM_PORT="$(upstream_default_port "$UPSTREAM_PROTOCOL")"
   [[ "$UPSTREAM_PORT" =~ ^[0-9]+$ ]] || die "Некорректный --upstream-port: $UPSTREAM_PORT"
   (( 10#$UPSTREAM_PORT >= 1 && 10#$UPSTREAM_PORT <= 65535 )) || die "Порт --upstream-port вне диапазона 1..65535"
   UPSTREAM_PORT=$((10#$UPSTREAM_PORT))
-  [[ -n "$UPSTREAM_SNI" ]] || UPSTREAM_SNI="$UPSTREAM_HOST"
+  if [[ -z "$UPSTREAM_SNI" ]]; then
+    if [[ "$UPSTREAM_PROTOCOL" == "reality" ]]; then UPSTREAM_SNI="www.microsoft.com"; else UPSTREAM_SNI="$UPSTREAM_HOST"; fi
+  fi
+  if [[ "$UPSTREAM_SNI" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+    :
+  else
+    validate_domain_name "$UPSTREAM_SNI" || die "Некорректный --upstream-sni: ${UPSTREAM_SNI}"
+  fi
   [[ -n "$UPSTREAM_FP" ]] || UPSTREAM_FP="firefox"
   [[ -n "$UPSTREAM_UUID" ]] || die "Нужен --upstream-uuid (VLESS_UUID основного сервера) или --upstream-state <state.env>"
   [[ "$UPSTREAM_UUID" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] \
     || die "VLESS_UUID основного сервера выглядит некорректно: $UPSTREAM_UUID"
+
+  if [[ "$reset_flow" == "1" && "$flow_explicit" == "0" ]]; then
+    UPSTREAM_FLOW="$(upstream_default_flow "$UPSTREAM_PROTOCOL")"
+  fi
+  case "$UPSTREAM_PROTOCOL" in
+    vision)
+      ;;
+    reality)
+      [[ -n "$UPSTREAM_FLOW" ]] || UPSTREAM_FLOW="xtls-rprx-vision"
+      [[ -n "$UPSTREAM_PUBLIC_KEY" ]] || die "Для upstream reality нужен --upstream-public-key (pbk) или --upstream-state"
+      [[ -n "$UPSTREAM_SHORT_ID" ]] || die "Для upstream reality нужен --upstream-short-id (sid) или --upstream-state"
+      ;;
+    xhttp)
+      UPSTREAM_FLOW=""
+      [[ -n "$UPSTREAM_PATH" ]] || die "Для upstream xhttp нужен --upstream-path (path из конфига основного сервера) или --upstream-state"
+      [[ -n "$UPSTREAM_XHTTP_MODE" ]] || UPSTREAM_XHTTP_MODE="auto"
+      ;;
+    ws)
+      UPSTREAM_FLOW=""
+      [[ -n "$UPSTREAM_PATH" ]] || die "Для upstream ws нужен --upstream-path (path из конфига основного сервера) или --upstream-state"
+      ;;
+    grpc)
+      UPSTREAM_FLOW=""
+      [[ -n "$UPSTREAM_SERVICE_NAME" ]] || die "Для upstream grpc нужен --upstream-service-name (serviceName из конфига основного сервера) или --upstream-state"
+      ;;
+  esac
+  [[ -n "$UPSTREAM_SPIDER_X" ]] || UPSTREAM_SPIDER_X="/"
+  [[ -n "$UPSTREAM_HOST_HEADER" ]] || UPSTREAM_HOST_HEADER="$UPSTREAM_SNI"
+
   if [[ " ${ROUTE_SELECTED[*]} " == *" reality "* ]]; then
     [[ -n "$REALITY_SNI" ]] || REALITY_SNI="www.microsoft.com"
     validate_domain_name "$REALITY_SNI" || die "REALITY: некорректный --reality-sni '${REALITY_SNI}'"
@@ -1639,19 +1828,19 @@ build_xray_inbounds_json() {
   fi
 }
 
-route_apply_xray_config() {
-  command -v jq >/dev/null 2>&1 || die "jq не установлен"
-  local inbounds tmp log backup
-  inbounds=$(build_xray_inbounds_json "${ROUTE_SELECTED[@]}") || die "Не удалось собрать inbound Xray"
-  [[ -n "$inbounds" && "$inbounds" != "[]" ]] || die "Не удалось собрать inbound Xray (пустой конфиг)"
-
-  tmp=$(mktemp /tmp/ma-proxy-route-xray.XXXXXX.json) || die "Не удалось создать временный конфиг Xray"
-  log=$(mktemp /tmp/ma-proxy-route-xray-test.XXXXXX.log) || { rm -f "$tmp"; die "Не удалось создать лог проверки Xray"; }
-
-  if ! jq -n --argjson inbounds "$inbounds" \
+route_write_xray_config_json() {
+  # $1 = flat|legacy; $2 = JSON inbounds; $3 = файл назначения
+  local fmt="$1" inbounds="$2" out="$3" flat=0
+  [[ "$fmt" == "flat" ]] && flat=1
+  jq -n --argjson flat "$flat" --argjson inbounds "$inbounds" \
+      --arg proto "$UPSTREAM_PROTOCOL" \
       --arg host "$UPSTREAM_HOST" --argjson port "$UPSTREAM_PORT" \
       --arg uuid "$UPSTREAM_UUID" --arg flow "$UPSTREAM_FLOW" \
-      --arg sni "$UPSTREAM_SNI" --arg fp "$UPSTREAM_FP" '
+      --arg sni "$UPSTREAM_SNI" --arg fp "$UPSTREAM_FP" \
+      --arg pbk "$UPSTREAM_PUBLIC_KEY" --arg sid "$UPSTREAM_SHORT_ID" \
+      --arg spx "$UPSTREAM_SPIDER_X" --arg path "$UPSTREAM_PATH" \
+      --arg mode "$UPSTREAM_XHTTP_MODE" --arg service "$UPSTREAM_SERVICE_NAME" \
+      --arg hh "$UPSTREAM_HOST_HEADER" '
     {
       log: {loglevel: "warning"},
       inbounds: $inbounds,
@@ -1660,8 +1849,69 @@ route_apply_xray_config() {
         {
           tag: "to-upstream",
           protocol: "vless",
-          settings: {vnext: [{address: $host, port: $port, users: [({id: $uuid, encryption: "none"} + (if $flow != "" then {flow: $flow} else {} end))]}]},
-          streamSettings: {network: "tcp", security: "tls", tlsSettings: {serverName: $sni, fingerprint: $fp}}
+          settings: (
+            if $flat == 1 then
+              ({address: $host, port: $port, id: $uuid, encryption: "none"} + (if $flow != "" then {flow: $flow} else {} end))
+            else
+              {vnext: [{address: $host, port: $port, users: [({id: $uuid, encryption: "none"} + (if $flow != "" then {flow: $flow} else {} end))]}]}
+            end
+          ),
+          streamSettings: (
+            if $proto == "reality" then
+              {
+                network: "tcp",
+                security: "reality",
+                realitySettings: {
+                  serverName: $sni,
+                  fingerprint: $fp,
+                  publicKey: $pbk,
+                  shortId: $sid,
+                  spiderX: $spx
+                }
+              }
+            elif $proto == "xhttp" then
+              {
+                network: "xhttp",
+                security: "tls",
+                tlsSettings: {serverName: $sni, fingerprint: $fp},
+                xhttpSettings: {
+                  host: $hh,
+                  path: $path,
+                  mode: $mode,
+                  extra: {
+                    xPaddingBytes: "100-1000",
+                    xmux: {
+                      maxConnections: "2-3",
+                      cMaxReuseTimes: 0,
+                      hMaxRequestTimes: "600-900",
+                      hMaxReusableSecs: "1800-3000",
+                      hKeepAlivePeriod: 0
+                    }
+                  }
+                }
+              }
+            elif $proto == "ws" then
+              {
+                network: "ws",
+                security: "tls",
+                tlsSettings: {serverName: $sni, fingerprint: $fp},
+                wsSettings: {path: $path, host: $hh}
+              }
+            elif $proto == "grpc" then
+              {
+                network: "grpc",
+                security: "tls",
+                tlsSettings: {serverName: $sni, fingerprint: $fp},
+                grpcSettings: {serviceName: $service}
+              }
+            else
+              {
+                network: "tcp",
+                security: "tls",
+                tlsSettings: {serverName: $sni, fingerprint: $fp}
+              }
+            end
+          )
         },
         {tag: "block", protocol: "blackhole", settings: {}}
       ],
@@ -1673,33 +1923,50 @@ route_apply_xray_config() {
           {type: "field", network: "tcp,udp", outboundTag: "to-upstream"}
         ]
       }
-    }' > "$tmp"; then
+    }' > "$out"
+}
+
+route_apply_xray_config() {
+  command -v jq >/dev/null 2>&1 || die "jq не установлен"
+  local inbounds tmp log backup
+  inbounds=$(build_xray_inbounds_json "${ROUTE_SELECTED[@]}") || die "Не удалось собрать inbound Xray"
+  [[ -n "$inbounds" && "$inbounds" != "[]" ]] || die "Не удалось собрать inbound Xray (пустой конфиг)"
+
+  tmp=$(mktemp /tmp/ma-proxy-route-xray.XXXXXX.json) || die "Не удалось создать временный конфиг Xray"
+  log=$(mktemp /tmp/ma-proxy-route-xray-test.XXXXXX.log) || { rm -f "$tmp"; die "Не удалось создать лог проверки Xray"; }
+
+  if ! route_write_xray_config_json flat "$inbounds" "$tmp"; then
     rm -f "$tmp" "$log"
     die "jq: не удалось собрать конфиг Xray"
   fi
 
-  if [[ "$DRY_RUN" == "1" ]]; then
-    if command -v xray >/dev/null 2>&1; then
-      if ! xray run -test -format=json -config "$tmp" >"$log" 2>&1; then
+  # Xray 26.12+ требует VLESS outbound в "плоском" формате settings (id/flow
+  # на верхнем уровне), старые версии — settings.vnext. Пробуем современный
+  # формат, при ошибке проверки откатываемся на legacy vnext.
+  if command -v xray >/dev/null 2>&1; then
+    if ! xray run -test -format=json -config "$tmp" >"$log" 2>&1; then
+      if route_write_xray_config_json legacy "$inbounds" "$tmp" \
+         && xray run -test -format=json -config "$tmp" >"$log" 2>&1; then
+        warn "Xray: используется legacy VLESS outbound (settings.vnext) — установленная версия Xray его требует"
+      else
         cat "$log" >&2 || true
         rm -f "$tmp" "$log"
-        die "Xray: конфигурация не прошла проверку"
+        die "Xray: новый конфиг не прошёл проверку — ${XRAY_CONFIG} не изменён. Если в логе жалоба на geosite/geoip — обновите geodata: bash <(curl -sL https://github.com/XTLS/Xray-install/raw/main/install-release.sh) update-geodata"
       fi
-    else
+    fi
+  fi
+
+  if [[ "$DRY_RUN" == "1" ]]; then
+    if ! command -v xray >/dev/null 2>&1; then
       warn "Xray dry-run: бинарник xray не установлен, проверка конфигурации пропущена"
     fi
     mkdir -p "$(dirname "$XRAY_CONFIG")"
     cp "$tmp" "$XRAY_CONFIG"
     rm -f "$tmp" "$log"
-    ok "Xray dry-run: конфиг ${XRAY_CONFIG} (вход ${ROUTE_SELECTED[*]}, upstream ${UPSTREAM_HOST}:${UPSTREAM_PORT})"
+    ok "Xray dry-run: конфиг ${XRAY_CONFIG} (вход ${ROUTE_SELECTED[*]}, upstream ${UPSTREAM_PROTOCOL} ${UPSTREAM_HOST}:${UPSTREAM_PORT})"
     return 0
   fi
 
-  if ! xray run -test -format=json -config "$tmp" >"$log" 2>&1; then
-    cat "$log" >&2 || true
-    rm -f "$tmp" "$log"
-    die "Xray: новый конфиг не прошёл проверку — ${XRAY_CONFIG} не изменён. Если в логе жалоба на geosite/geoip — обновите geodata: bash <(curl -sL https://github.com/XTLS/Xray-install/raw/main/install-release.sh) update-geodata"
-  fi
   rm -f "$log"
 
   mkdir -p "$(dirname "$XRAY_CONFIG")"
@@ -1719,7 +1986,7 @@ route_apply_xray_config() {
       die "Xray не запустился; новый конфиг оставлен для диагностики"
     fi
   fi
-  ok "Xray: вход ${ROUTE_SELECTED[*]} -> ${UPSTREAM_HOST}:${UPSTREAM_PORT}"
+  ok "Xray: вход ${ROUTE_SELECTED[*]} -> upstream ${UPSTREAM_PROTOCOL} ${UPSTREAM_HOST}:${UPSTREAM_PORT}"
 }
 
 # ------------------------------ клиентские файлы ------------------------------
@@ -1905,7 +2172,7 @@ EOF
     printf '%s\n' '- VLESS + REALITY + Vision: Karing, Happ, v2rayN, Hiddify, Clash Verge Rev (клиент с поддержкой REALITY).'
     printf '\n== Status ==\n'
     printf 'Works: %s\n' "${INSTALLED_NOW:-none}"
-    printf 'Route upstream: VLESS+TLS+Vision %s:%s\n' "$UPSTREAM_HOST" "$UPSTREAM_PORT"
+    printf 'Route upstream: %s %s:%s\n' "$(upstream_proto_label "$UPSTREAM_PROTOCOL")" "$UPSTREAM_HOST" "$UPSTREAM_PORT"
   } >> "$keys"
 
   {
@@ -1952,8 +2219,8 @@ route_print_summary() {
   ok "route-узел готов"
   printf '  Входные протоколы: %s\n' "${parts% }"
   printf '  Домен: %s\n' "${DOMAIN:-не используется}"
-  printf '  Выход в интернет: VLESS+TLS+Vision -> %s:%s (flow: %s, SNI: %s)\n' \
-    "$UPSTREAM_HOST" "$UPSTREAM_PORT" "${UPSTREAM_FLOW:-none}" "$UPSTREAM_SNI"
+  printf '  Выход в интернет: %s -> %s:%s (flow: %s, SNI: %s)\n' \
+    "$(upstream_proto_label "$UPSTREAM_PROTOCOL")" "$UPSTREAM_HOST" "$UPSTREAM_PORT" "${UPSTREAM_FLOW:-none}" "$UPSTREAM_SNI"
   printf '  Российские домены/IP -> direct (IP этого узла)\n'
   printf '  Клиентские файлы: %s\n' "$CLIENT_DIR"
   printf '  Ключи: %s/proxy-keys.txt\n' "$CLIENT_DIR"

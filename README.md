@@ -559,7 +559,18 @@ inbound-протоколами, nginx/сертификат (если нужны 
 | VLESS + TLS + gRPC | `grpc` | `8452/tcp` | нужен |
 
 `Trojan TLS` в route-установщик не входит. Upstream (route → зарубежный
-сервер) сейчас один: **VLESS + TLS + Vision** на основной сервер.
+сервер) выбирается опцией `--upstream-protocol`:
+
+| Upstream | `--upstream-protocol` | Порт по умолчанию | Дополнительные параметры |
+|---|---|---|---|
+| VLESS + TLS + Vision | `vision` (по умолчанию) | `8445/tcp` | `--upstream-flow` (по умолчанию `xtls-rprx-vision`) |
+| VLESS + REALITY + Vision | `reality` | `8446/tcp` | `--upstream-public-key`, `--upstream-short-id`, `--upstream-sni` (REALITY serverName) |
+| VLESS + TLS + XHTTP | `xhttp` | `8448/tcp` | `--upstream-path`, `--upstream-xhttp-mode` (по умолчанию `auto`) |
+| VLESS + TLS + WebSocket | `ws` | `8451/tcp` | `--upstream-path` |
+| VLESS + TLS + gRPC | `grpc` | `8452/tcp` | `--upstream-service-name` |
+
+Общие параметры upstream: `--upstream-host`, `--upstream-port`, `--upstream-uuid`,
+`--upstream-sni`, `--upstream-fp`, `--upstream-host-header`.
 Порты можно изменить через `VISION_PORT`, `REALITY_PORT`, `XHTTP_TLS_PORT`,
 `WS_PORT`, `GRPC_PORT`; `--listen-port` меняет порт Vision.
 
@@ -569,8 +580,8 @@ inbound-протоколами, nginx/сертификат (если нужны 
   QR-код и готовый клиентский JSON Xray в `/root/ma-proxy-route-client`
   (SOCKS5-порты: Vision 10812, REALITY 10821, XHTTP 10813, WS 10819,
   gRPC 10820);
-- Xray outbounds: `direct`, `to-upstream` (VLESS+TLS+Vision на основной
-  сервер) и `block`;
+- Xray outbounds: `direct`, `to-upstream` (выбранный upstream-протокол на
+  основной сервер) и `block`;
 - routing: `geosite:category-ru`, `geosite:located-in-ru`,
   `regexp:\.(ru|su|xn--p1ai)$`, `geoip:in-ru`, `geoip:private` → `direct`;
   остальное → `to-upstream`;
@@ -588,10 +599,13 @@ inbound-протоколами, nginx/сертификат (если нужны 
   домен route-узла с A-записью на него, открытый `80/tcp` на время ACME;
 - для `reality` домен и сертификат не обязательны; если домен не задан,
   TLS/nginx не устанавливаются, а локальная подписка получает имя `proxy.*`;
-- параметры upstream: `--upstream-host`, `--upstream-port` (по умолчанию
-  `8445`), `--upstream-uuid`; либо `--upstream-state <state.env>` основного
-  сервера — из него берутся `DOMAIN`/`PUBLIC_IP`, `VISION_PORT`,
-  `FINGERPRINT` и `VLESS_UUID` (явные флаги имеют приоритет);
+- параметры upstream: `--upstream-protocol`, `--upstream-host`, `--upstream-port`
+  (по умолчанию зависит от протокола), `--upstream-uuid` и параметры выбранного
+  протокола (см. таблицу); либо `--upstream-state <state.env>` основного
+  сервера — из него берутся `DOMAIN`/`PUBLIC_IP`, порт нужного inbound,
+  `FINGERPRINT`, `VLESS_UUID`, `VLESS_PATH`, `GRPC_SERVICE`, `XHTTP_MODE`,
+  `REALITY_PUBLIC_KEY`, `REALITY_SHORT_ID`, `REALITY_SNI` (явные флаги имеют
+  приоритет);
 - firewall (nftables) и проброс портов в контейнер настраиваются на хосте;
   открыть порты выбранных inbound-протоколов, `80/tcp` (ACME) и порт
   подписки, если публикуется HTTPS.
@@ -605,6 +619,22 @@ sudo cp /etc/ma-proxy-installer/state.env /root/route-01-state.env  # содер
 sudo bash ma-proxy-route-installer.sh \
   --domain route-02.example.com --email me@example.com \
   --upstream-state /root/route-01-state.env
+
+# upstream REALITY (основной сервер слушает Reality на 8446)
+sudo bash ma-proxy-route-installer.sh --protocols vision \
+  --domain route-02.example.com \
+  --upstream-protocol reality --upstream-state /root/route-01-state.env
+
+# upstream XHTTP / WebSocket / gRPC
+sudo bash ma-proxy-route-installer.sh --protocols vision \
+  --domain route-02.example.com \
+  --upstream-protocol xhttp --upstream-state /root/route-01-state.env
+sudo bash ma-proxy-route-installer.sh --protocols vision \
+  --domain route-02.example.com \
+  --upstream-protocol ws --upstream-state /root/route-01-state.env
+sudo bash ma-proxy-route-installer.sh --protocols vision \
+  --domain route-02.example.com \
+  --upstream-protocol grpc --upstream-state /root/route-01-state.env
 
 # все входные протоколы; при необходимости домен можно не указывать для Reality-only
 sudo bash ma-proxy-route-installer.sh --protocols all \
@@ -669,6 +699,10 @@ sudo bash ma-proxy-route-installer.sh --subscription-only
 - Проверено сохранение порта Mieru в state, отказ менять порт без `--force`,
   перенастройка `MIERU_PORT=9444`, возврат на 8444 и обновление подписки.
 - `bash -n` для `ma-proxy-installer.sh` проходит.
+- 23.12.2026: route-установщик проверен dry-run для всех upstream-протоколов
+  (`vision`, `reality`, `xhttp`, `ws`, `grpc`) с `--upstream-state` основного
+  сервера; конфиги проверены `xray run -test` (Xray 26.12.22, современный
+  VLESS outbound `settings` с автоматическим fallback на `settings.vnext`).
 - 22.12.2026 локально проверены `--dry-run --protocols all` (11 протоколов,
   включая `reality`) и `--no-domain --protocols reality`; конфиги Xray
   проверены `xray run -test` (Xray 26.11.9), REALITY handshake проверен
