@@ -18,7 +18,7 @@
 set -Eeuo pipefail
 umask 022
 
-VERSION="1.1.1"
+VERSION="1.1.2"
 
 if [[ -t 1 ]]; then
   C_RED=$'\e[31m'; C_GREEN=$'\e[32m'; C_YELLOW=$'\e[33m'
@@ -145,6 +145,26 @@ ask_yes_no() {
       *) warn "Ответьте y или n" ;;
     esac
   done
+}
+
+prompt_cert_paths() {
+  local default_cert="$1" default_key="$2" cert_var="$3" key_var="$4"
+  local c="${!cert_var:-}" k="${!key_var:-}"
+  if [[ "$ASSUME_YES" == "1" ]]; then
+    [[ -s "$c" && -s "$k" ]] || die "Не найден сертификат или ключ: ${c:-<пусто>} / ${k:-<пусто>}"
+    printf -v "$cert_var" '%s' "$c"
+    printf -v "$key_var" '%s' "$k"
+    return 0
+  fi
+  while :; do
+    ask "Путь к fullchain сертификата" "${c:-$default_cert}" c
+    ask "Путь к privkey сертификата" "${k:-$default_key}" k
+    if [[ -s "$c" && -s "$k" ]]; then break; fi
+    warn "Не найден сертификат или ключ: ${c} / ${k}"
+    c=""; k=""
+  done
+  printf -v "$cert_var" '%s' "$c"
+  printf -v "$key_var" '%s' "$k"
 }
 
 valid_domain() {
@@ -397,8 +417,16 @@ main() {
     local le_cert="/etc/letsencrypt/live/${domain}/fullchain.pem"
     local le_key="/etc/letsencrypt/live/${domain}/privkey.pem"
     local issue_cert="n" le_email="${EMAIL_ARG:-}"
-    if [[ -z "$cert" && -z "$key" && "$DRY_RUN" != "1" ]]; then
-      if [[ ! -s "$le_cert" || ! -s "$le_key" ]]; then
+    local explicit_cert=0
+    if [[ -n "$cert" || -n "$key" ]]; then explicit_cert=1; fi
+    if [[ "$explicit_cert" == "0" ]]; then
+      if [[ "$DRY_RUN" == "1" ]]; then
+        cert="${cert:-$le_cert}"
+        key="${key:-$le_key}"
+      elif [[ -s "$le_cert" && -s "$le_key" ]]; then
+        cert="$le_cert"; key="$le_key"
+        info "Использую существующий сертификат: ${cert}"
+      else
         ask_yes_no "Сертификат для ${domain} не найден. Выпустить через Let's Encrypt (certbot) сейчас?" "y" issue_cert
         if [[ "$issue_cert" == "y" ]]; then
           ensure_certbot
@@ -406,13 +434,19 @@ main() {
           issue_letsencrypt_cert "$domain" "$le_email"
           cert="$le_cert"; key="$le_key"
         fi
+        if [[ ! -s "${cert:-}" || ! -s "${key:-}" ]]; then
+          prompt_cert_paths "$le_cert" "$le_key" cert key
+        fi
       fi
-    fi
-    ask "Путь к fullchain сертификата" "${cert:-$le_cert}" cert
-    ask "Путь к privkey сертификата" "${key:-$le_key}" key
-    if [[ "$DRY_RUN" != "1" ]]; then
-      [[ -s "$cert" ]] || die "Не найден сертификат: ${cert}"
-      [[ -s "$key" ]] || die "Не найден ключ: ${key}"
+    elif [[ "$DRY_RUN" != "1" ]]; then
+      if [[ ! -s "$cert" || ! -s "$key" ]]; then
+        warn "Указанные пути к сертификату/ключу не найдены: ${cert:-<пусто>} / ${key:-<пусто>}"
+        if [[ "$ASSUME_YES" == "1" ]]; then
+          die "Не найден сертификат или ключ: ${cert:-<пусто>} / ${key:-<пусто>}"
+        fi
+        cert=""; key=""
+        prompt_cert_paths "$le_cert" "$le_key" cert key
+      fi
     fi
   else
     cert=""; key=""
