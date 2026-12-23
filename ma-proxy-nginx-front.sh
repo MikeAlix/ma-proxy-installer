@@ -18,7 +18,7 @@
 set -Eeuo pipefail
 umask 022
 
-VERSION="1.1.0"
+VERSION="1.1.1"
 
 if [[ -t 1 ]]; then
   C_RED=$'\e[31m'; C_GREEN=$'\e[32m'; C_YELLOW=$'\e[33m'
@@ -157,11 +157,68 @@ valid_port() {
   [[ "$p" =~ ^[0-9]+$ ]] && (( 10#$p >= 1 && 10#$p <= 65535 ))
 }
 
+nginx_has_static_stream() {
+  nginx -V 2>&1 | grep -qE -- '--with-stream([[:space:]]|$)'
+}
+
+nginx_stream_module_file() {
+  local f
+  for f in \
+    /usr/lib/nginx/modules/ngx_stream_module.so \
+    /usr/lib64/nginx/modules/ngx_stream_module.so \
+    /usr/share/nginx/modules/ngx_stream_module.so; do
+    if [[ -f "$f" ]]; then
+      printf '%s\n' "$f"
+      return 0
+    fi
+  done
+  return 1
+}
+
+nginx_stream_module_loaded() {
+  if nginx_has_static_stream; then return 0; fi
+  grep -RqsE 'load_module[[:space:]]+.*ngx_stream_module\.so' \
+    "$NGINX_CONF" /etc/nginx/modules-enabled /etc/nginx/conf.d 2>/dev/null
+}
+
 check_nginx_stream() {
   command -v nginx >/dev/null 2>&1 || die "nginx не установлен"
   if ! nginx -V 2>&1 | grep -q -- '--with-stream'; then
-    die "nginx собран без stream. Установите libnginx-mod-stream (Debian: apt install libnginx-mod-stream) или используйте Incus proxy/nftables для портов."
+    die "nginx собран без stream. Используйте Incus proxy/nftables для портов или установите nginx с модулем stream."
   fi
+  if nginx_stream_module_loaded; then
+    return 0
+  fi
+  if [[ "$DRY_RUN" == "1" ]]; then
+    warn "stream-модуль nginx сейчас не подключён; при реальном запуске скрипт предложит установить libnginx-mod-stream."
+    return 0
+  fi
+
+  local ans="n"
+  if [[ "$ASSUME_YES" == "1" ]]; then ans="y"; else
+    ask_yes_no "nginx поддерживает stream только как динамический модуль, но он не подключён. Установить пакет libnginx-mod-stream?" "y" ans
+  fi
+  [[ "$ans" == "y" ]] || die "Установите libnginx-mod-stream и повторите запуск: apt-get install -y libnginx-mod-stream"
+  command -v apt-get >/dev/null 2>&1 || die "apt-get не найден; установите libnginx-mod-stream вручную."
+  info "Установка libnginx-mod-stream..."
+  apt-get update -y || die "apt-get update не удался"
+  apt-get install -y --no-install-recommends libnginx-mod-stream || die "Не удалось установить libnginx-mod-stream"
+
+  if ! nginx_stream_module_loaded; then
+    local modfile
+    modfile=$(nginx_stream_module_file 2>/dev/null || true)
+    if [[ -n "$modfile" ]] && grep -q 'modules-enabled' "$NGINX_CONF" 2>/dev/null; then
+      mkdir -p /etc/nginx/modules-enabled
+      printf 'load_module %s;\n' "$modfile" > /etc/nginx/modules-enabled/60-ma-proxy-stream.conf
+      chmod 644 /etc/nginx/modules-enabled/60-ma-proxy-stream.conf
+    fi
+  fi
+  if ! nginx_stream_module_loaded; then
+    local modfile_hint
+    modfile_hint=$(nginx_stream_module_file 2>/dev/null || true)
+    die "stream-модуль всё ещё не подключён. Проверьте в /etc/nginx/nginx.conf наличие 'include /etc/nginx/modules-enabled/*.conf;' и добавьте 'load_module ${modfile_hint:-modules/ngx_stream_module.so};' перед блоками events/http."
+  fi
+  ok "stream-модуль nginx подключён"
 }
 
 reload_or_start_nginx() {
