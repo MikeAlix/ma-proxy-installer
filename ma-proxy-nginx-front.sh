@@ -10,14 +10,15 @@
 #    - HTTP/HTTPS-сайт домена: заглушку и/или HTTPS-подписку через
 #      reverse proxy к nginx внутри Incus-контейнера.
 #
-#  Скрипт НЕ устанавливает nginx/certbot/сертификат: внешний nginx и SSL
-#  должны уже работать. Сертификат нужен только для HTTP/HTTPS-части.
+#  Скрипт НЕ устанавливает nginx. Если сертификата для домена ещё нет,
+#  скрипт может выпустить его через Let's Encrypt (certbot) и при
+#  необходимости установить пакет certbot.
 # =============================================================================
 
 set -Eeuo pipefail
 umask 022
 
-VERSION="1.0.0"
+VERSION="1.1.0"
 
 if [[ -t 1 ]]; then
   C_RED=$'\e[31m'; C_GREEN=$'\e[32m'; C_YELLOW=$'\e[33m'
@@ -43,6 +44,7 @@ INNER_HTTP_PORT_ARG=""
 INNER_SUB_PORT_ARG=""
 CERT_ARG=""
 KEY_ARG=""
+EMAIL_ARG=""
 NO_HTTP=0
 NO_SUB=0
 NO_UDP=0
@@ -70,6 +72,7 @@ Incus-контейнером с Xray/MA Proxy.
   --no-udp                  Не пробрасывать Hysteria2 UDP
   --cert <file>             fullchain сертификата (по умолчанию LE-путь)
   --key <file>              privkey сертификата
+  --email <e>               Email для Let's Encrypt (если будет выпускаться сертификат)
   --dry-run                 Только показать конфиги, ничего не менять
   --yes                     Не задавать подтверждающие вопросы
   -h, --help                Эта справка
@@ -102,6 +105,8 @@ parse_args() {
       --cert=*)            CERT_ARG="${1#*=}"; shift ;;
       --key)               [[ $# -ge 2 ]] || die "--key требует значение"; KEY_ARG="$2"; shift 2 ;;
       --key=*)             KEY_ARG="${1#*=}"; shift ;;
+      --email)             [[ $# -ge 2 ]] || die "--email требует значение"; EMAIL_ARG="$2"; shift 2 ;;
+      --email=*)           EMAIL_ARG="${1#*=}"; shift ;;
       --no-http)           NO_HTTP=1; shift ;;
       --no-subscription)   NO_SUB=1; shift ;;
       --no-udp)            NO_UDP=1; shift ;;
@@ -116,7 +121,7 @@ parse_args() {
 
 ask() {
   local prompt="$1" default="$2" var="$3" val=""
-  if [[ "$ASSUME_YES" == "1" && -n "$default" ]]; then
+  if [[ "$ASSUME_YES" == "1" ]]; then
     val="$default"
   else
     read -r -p "${prompt}${default:+ [$default]}: " val || true
@@ -157,6 +162,88 @@ check_nginx_stream() {
   if ! nginx -V 2>&1 | grep -q -- '--with-stream'; then
     die "nginx собран без stream. Установите libnginx-mod-stream (Debian: apt install libnginx-mod-stream) или используйте Incus proxy/nftables для портов."
   fi
+}
+
+reload_or_start_nginx() {
+  if command -v systemctl >/dev/null 2>&1; then
+    if systemctl is-active --quiet nginx 2>/dev/null; then
+      systemctl reload nginx
+    else
+      systemctl start nginx
+    fi
+  else
+    nginx -s reload 2>/dev/null || nginx
+  fi
+}
+
+ensure_certbot() {
+  if command -v certbot >/dev/null 2>&1; then
+    return 0
+  fi
+  local ans="n"
+  if [[ "$ASSUME_YES" == "1" ]]; then
+    ans="y"
+  else
+    ask_yes_no "certbot не установлен. Установить пакет certbot через apt-get?" "y" ans
+  fi
+  [[ "$ans" == "y" ]] || die "Установите certbot (например: apt-get install -y certbot) и повторите запуск скрипта."
+  command -v apt-get >/dev/null 2>&1 || die "apt-get не найден; установите certbot вручную."
+  info "Установка certbot..."
+  apt-get update -y || die "apt-get update не удался"
+  apt-get install -y --no-install-recommends certbot || die "Не удалось установить certbot"
+  command -v certbot >/dev/null 2>&1 || die "certbot не найден после установки"
+}
+
+issue_letsencrypt_cert() {
+  # Временный HTTP-сайт для webroot-проверки Let's Encrypt, затем certbot.
+  local domain="$1" email="$2" webroot="/var/www/letsencrypt"
+  local bsite="${SITES_AVAIL}/ma-proxy-acme-${domain}.conf"
+  local blink="${SITES_ENABLED}/ma-proxy-acme-${domain}.conf"
+  local -a certbot_args=(certonly --webroot -w "$webroot" -d "$domain" --non-interactive --agree-tos)
+  info "Временный HTTP-сайт для ACME: ${domain}"
+  mkdir -p "${webroot}/.well-known/acme-challenge" || die "Не удалось создать ${webroot}/.well-known/acme-challenge"
+  mkdir -p "$SITES_AVAIL" "$SITES_ENABLED" || die "Не удалось создать каталоги nginx"
+  chmod 755 "$webroot" "${webroot}/.well-known" "${webroot}/.well-known/acme-challenge" 2>/dev/null || true
+  cat > "$bsite" <<EOF
+# Temporary ACME bootstrap by ma-proxy-nginx-front.sh
+server {
+    listen 80;
+    listen [::]:80;
+    server_name ${domain};
+
+    location ^~ /.well-known/acme-challenge/ {
+        root ${webroot};
+        default_type text/plain;
+    }
+
+    location / {
+        return 404;
+    }
+}
+EOF
+  chmod 644 "$bsite"
+  ln -sfn "$bsite" "$blink" || { rm -f "$bsite"; die "Не удалось создать ${blink}"; }
+  if ! nginx -t 2>&1; then
+    rm -f "$bsite" "$blink"
+    die "Временный ACME-конфиг nginx не прошёл проверку"
+  fi
+  if ! reload_or_start_nginx 2>&1; then
+    rm -f "$bsite" "$blink"
+    reload_or_start_nginx >/dev/null 2>&1 || true
+    die "Не удалось запустить/перезагрузить nginx для ACME"
+  fi
+  if [[ -n "$email" ]]; then
+    certbot_args+=(--email "$email")
+  else
+    certbot_args+=(--register-unsafely-without-email)
+  fi
+  if ! certbot "${certbot_args[@]}"; then
+    rm -f "$bsite" "$blink"
+    reload_or_start_nginx >/dev/null 2>&1 || true
+    die "Не удалось выпустить сертификат Let's Encrypt. Проверьте DNS, доступность 80/tcp снаружи и лог certbot."
+  fi
+  rm -f "$bsite" "$blink"
+  ok "Сертификат Let's Encrypt получен для ${domain}"
 }
 
 parse_ports_csv() {
@@ -250,8 +337,22 @@ main() {
   if [[ "$enable_http" == "y" || "$enable_sub" == "y" ]]; then need_web=1; fi
 
   if [[ "$need_web" == "1" ]]; then
-    ask "Путь к fullchain сертификата" "${cert:-/etc/letsencrypt/live/${domain}/fullchain.pem}" cert
-    ask "Путь к privkey сертификата" "${key:-/etc/letsencrypt/live/${domain}/privkey.pem}" key
+    local le_cert="/etc/letsencrypt/live/${domain}/fullchain.pem"
+    local le_key="/etc/letsencrypt/live/${domain}/privkey.pem"
+    local issue_cert="n" le_email="${EMAIL_ARG:-}"
+    if [[ -z "$cert" && -z "$key" && "$DRY_RUN" != "1" ]]; then
+      if [[ ! -s "$le_cert" || ! -s "$le_key" ]]; then
+        ask_yes_no "Сертификат для ${domain} не найден. Выпустить через Let's Encrypt (certbot) сейчас?" "y" issue_cert
+        if [[ "$issue_cert" == "y" ]]; then
+          ensure_certbot
+          ask "Email для Let's Encrypt (можно пусто)" "${le_email}" le_email
+          issue_letsencrypt_cert "$domain" "$le_email"
+          cert="$le_cert"; key="$le_key"
+        fi
+      fi
+    fi
+    ask "Путь к fullchain сертификата" "${cert:-$le_cert}" cert
+    ask "Путь к privkey сертификата" "${key:-$le_key}" key
     if [[ "$DRY_RUN" != "1" ]]; then
       [[ -s "$cert" ]] || die "Не найден сертификат: ${cert}"
       [[ -s "$key" ]] || die "Не найден ключ: ${key}"
@@ -428,10 +529,10 @@ EOF
   fi
 
   nginx -t 2>&1 || { rollback; die "nginx -t не прошёл; изменения откатаны"; }
-  if command -v systemctl >/dev/null 2>&1; then
-    systemctl reload nginx 2>&1 || { rollback; nginx -t >/dev/null 2>&1 && systemctl reload nginx >/dev/null 2>&1 || true; die "Не удалось перезагрузить nginx; изменения откатаны"; }
-  else
-    nginx -s reload 2>&1 || { rollback; die "Не удалось перезагрузить nginx; изменения откатаны"; }
+  if ! reload_or_start_nginx 2>&1; then
+    rollback
+    nginx -t >/dev/null 2>&1 && reload_or_start_nginx >/dev/null 2>&1 || true
+    die "Не удалось перезагрузить nginx; изменения откатаны"
   fi
   rm -rf "$work"
   trap - EXIT
