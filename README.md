@@ -12,6 +12,10 @@
   портов Xray/Hysteria2 и HTTP/HTTPS-проксирование заглушки и подписки к
   Incus-контейнеру; при отсутствии `nginx` может установить `nginx` и
   `libnginx-mod-stream`.
+- `ma-proxy-bridge-installer.sh` — самодостаточный общий установщик из трёх
+  этапов: upstream (основной сервер) → route-узел → nginx-прокси. Внутри уже
+  упакованы все три скрипта, а данные между этапами сохраняются в
+  `/root/ma-proxy-handoff/` для копирования между серверами.
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 ![Debian 13](https://img.shields.io/badge/Debian-13%20trixie-A81D33?logo=debian&logoColor=white)
@@ -26,6 +30,129 @@
 Скрипт **не меняет SSH-порты, sudo-пользователей, root-логин и fail2ban**.
 Настройка ОС, firewall и SSH-hardening в этот проект не входят — здесь только
 proxy-протоколы, клиентские файлы и HTTPS-подписка.
+
+## Общий поэтапный установщик `ma-proxy-bridge-installer.sh`
+
+Один самодостаточный файл: три скрипта уже упакованы внутрь, поэтому его можно
+копировать на сервер/в контейнер и запускать только нужный этап. Без аргументов
+в терминале открывается меню этапов; для автоматизации есть `--stage 1|2|3`.
+
+```text
+Интернет
+  │  VLESS+TLS+WebSocket / WS / gRPC / XHTTP
+  ▼
+этап 3: nginx-прокси контейнер (SSL, TLS-терминация или stream)
+  ▼
+этап 2: route-01 контейнер (Xray: вход + outbound)
+  ▼
+этап 1: route-02 зарубежный контейнер (основной Xray, без внешнего прокси)
+```
+
+### Этап 1 — основной сервер route-02
+
+Запускается в VPN-контейнере основного сервера. Внешнего nginx-прокси нет:
+нужные порты проброшены в контейнер сразу.
+
+```bash
+sudo bash ma-proxy-bridge-installer.sh --stage 1 \
+  --domain route-02.example.com \
+  --protocols vision,ws,grpc \
+  --email admin@example.com --yes
+```
+
+После установки создаётся:
+
+```text
+/root/ma-proxy-handoff/route-02/route-02.env       state.env основного сервера (600)
+/root/ma-proxy-handoff/route-02/route-02-info.txt  VLESS_UUID, VLESS_PATH, порты, ключи
+/root/ma-proxy-handoff/route-02/client/            клиентские файлы (если есть)
+```
+
+В `route-02-info.txt` сразу есть `VLESS_UUID`, `VLESS_PATH` (path WS/XHTTP для
+upstream), `WS_PORT`, `GRPC_SERVICE`, `XHTTP_MODE`, Reality pbk/sid/SNI и порты
+всех протоколов. Скопируйте каталог `route-02` на route-01:
+
+```bash
+scp -r /root/ma-proxy-handoff/route-02 root@route-01:/root/ma-proxy-handoff/
+```
+
+### Этап 2 — route-01
+
+Запускается на route-01. Handoff route-02 должен лежать в
+`/root/ma-proxy-handoff/route-02/route-02.env`; из него route-установщик
+автоматически берёт upstream-параметры. Режим route-01 выбирается вопросом или
+флагом `--route-mode`:
+
+- `--route-mode external` — TLS завершает внешний nginx-прокси (нужен этап 3);
+- `--route-mode direct` — nginx + SSL устанавливаются в этом же контейнере;
+  порты `80/tcp` и `443/tcp` нужно пробросить в route-01 вручную, этап 3 не
+  нужен.
+
+```bash
+# внешний nginx-прокси (этап 3 обязателен)
+sudo bash ma-proxy-bridge-installer.sh --stage 2 \
+  --route-mode external \
+  --protocols ws --domain route-01.example.com --yes
+
+# напрямую, nginx+SSL в route-01 (этап 3 не нужен)
+sudo bash ma-proxy-bridge-installer.sh --stage 2 \
+  --route-mode direct \
+  --protocols ws --domain route-01.example.com --yes
+```
+
+После установки:
+
+```text
+/root/ma-proxy-handoff/route-01/route-01.env
+/root/ma-proxy-handoff/route-01/route-01-info.txt
+/root/ma-proxy-handoff/route-01/nginx-external-tls.env   (только external)
+/root/ma-proxy-handoff/route-01/client/                  ссылки, QR, JSON для импорта
+```
+
+В `route-01.env`/`info` сохраняются домен, внутренний IP route-01,
+`INSTALLED`, `WS_PATH`/`WS_PORT`, gRPC serviceName/порт, XHTTP path/порт/mode,
+список портов входа. Для `external` скопируйте `route-01` на
+nginx-прокси-контейнер и запустите там этап 3:
+
+```bash
+scp -r /root/ma-proxy-handoff/route-01 root@proxy:/root/ma-proxy-handoff/
+```
+
+### Этап 3 — nginx-прокси с SSL
+
+Запускается в nginx-прокси-контейнере; handoff route-01 должен лежать в
+`/root/ma-proxy-handoff/route-01/`.
+
+```bash
+sudo bash ma-proxy-bridge-installer.sh --stage 3 \
+  --handoff-root /root/ma-proxy-handoff --yes
+```
+
+Режим этапа 3 определяется по handoff (`ROUTE_EXTERNAL_TLS`) или флагом
+`--proxy-mode`:
+
+- `external` — nginx терминирует TLS и проксирует WebSocket/gRPC/XHTTP в
+  route-01 по HTTP; используется для входов, установленных с `--external-tls`;
+- `stream` — nginx пробрасывает порты как L4 stream в route-01, где должен быть
+  собственный TLS-сертификат (режим для TLS-входов route-01).
+
+После настройки nginx клиентские файлы из handoff копируются в
+`/root/ma-proxy-client` (можно изменить `--proxy-client-dir`), поэтому ключ для
+импорта уже находится в контейнере с nginx-прокси:
+
+```bash
+/root/ma-proxy-client/vless-ws-tls.txt
+/root/ma-proxy-client/vless-grpc-tls.txt
+/root/ma-proxy-client/vless-xhttp-tls.txt
+```
+
+`route-02.env`, `route-01.env` и клиентские файлы содержат секреты — каталог
+`/root/ma-proxy-handoff` и файлы создаются с правами только для root (`600/700`).
+Не публикуйте их.
+
+Дополнительные аргументы передаются дочернему скрипту этапа как есть:
+`--yes`, `--protocols`, `--domain`, `--ports`, `--http-port`,
+`--subscription-port`, `--ws-path`, `--no-http`, `--no-subscription` и др.
 
 ## Содержание
 

@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.5.7 — 2026-12-24
+
+- Добавлен самодостаточный общий установщик `ma-proxy-bridge-installer.sh`
+  с тремя этапами: upstream route-02, route-01 и nginx-прокси.
+  Внутрь упакованы текущие `ma-proxy-installer.sh`,
+  `ma-proxy-route-installer.sh` и `ma-proxy-nginx-front.sh`.
+- Между этапами сохраняются handoff-файлы в `/root/ma-proxy-handoff/`:
+  `route-02.env`/`route-02-info.txt` (VLESS_UUID, VLESS_PATH, порты и
+  параметры протоколов), `route-01.env`/`route-01-info.txt`,
+  `nginx-external-tls.env` и `client/` со ссылками/QR/JSON.
+- Этап 2 поддерживает `--route-mode external` (TLS на внешнем nginx) и
+  `--route-mode direct` (nginx+SSL в route-01, порты 80/443 пробрасываются
+  вручную, этап 3 не нужен).
+- Этап 3 поддерживает `--proxy-mode external` (TLS-терминация + HTTP-прокси
+  WS/gRPC/XHTTP) и `--proxy-mode stream` (L4-проброс портов в route-01);
+  после настройки клиентские файлы копируются в `/root/ma-proxy-client`
+  nginx-прокси-контейнера.
+
 ## 1.5.6 — 2026-12-24
 
 - README: добавлен раздел «Как получить `VLESS_UUID` и WebSocket path» —
