@@ -18,7 +18,7 @@
 set -Eeuo pipefail
 umask 022
 
-VERSION="1.1.3"
+VERSION="1.2.0"
 
 if [[ -t 1 ]]; then
   C_RED=$'\e[31m'; C_GREEN=$'\e[32m'; C_YELLOW=$'\e[33m'
@@ -37,6 +37,7 @@ SITES_AVAIL="${SITES_AVAIL:-/etc/nginx/sites-available}"
 SITES_ENABLED="${SITES_ENABLED:-/etc/nginx/sites-enabled}"
 
 DOMAIN_ARG=""
+MODE_ARG=""
 INNER_ARG=""
 PORTS_ARG=""
 UDP_PORT_ARG=""
@@ -48,6 +49,7 @@ EMAIL_ARG=""
 NO_HTTP=0
 NO_SUB=0
 NO_UDP=0
+INSECURE_INNER_SSL=0
 DRY_RUN=0
 ASSUME_YES=0
 
@@ -60,6 +62,11 @@ ma-proxy-nginx-front.sh — интерактивная настройка вне
 Incus-контейнером с Xray/MA Proxy.
 
 Опции (все необязательны; без них значения запрашиваются интерактивно):
+  --mode <site|vpn>         Тип домена:
+                            site — обычный HTTP/HTTPS-сайт в контейнере
+                                   (внутренний backend http://IP:80);
+                            vpn  — домен для VPN-протоколов (stream L4 -> Xray,
+                                   опционально заглушка/подписка)
   --domain <d>              Публичный домен (например route-01.example.com)
   --inner-ip <ip>           IP или hostname внутреннего Incus-контейнера
   --ports <csv>             TCP-порты для stream-проброса
@@ -70,6 +77,7 @@ Incus-контейнером с Xray/MA Proxy.
   --no-http                 Не проксировать HTTP-заглушку
   --no-subscription         Не проксировать HTTPS-подписку
   --no-udp                  Не пробрасывать Hysteria2 UDP
+  --insecure-inner-ssl      Не проверять сертификат внутреннего nginx для /s/
   --cert <file>             fullchain сертификата (по умолчанию LE-путь)
   --key <file>              privkey сертификата
   --email <e>               Email для Let's Encrypt (если будет выпускаться сертификат)
@@ -89,6 +97,8 @@ EOF
 parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
+      --mode)              [[ $# -ge 2 ]] || die "--mode требует значение (site|vpn)"; MODE_ARG="$2"; shift 2 ;;
+      --mode=*)            MODE_ARG="${1#*=}"; shift ;;
       --domain)            [[ $# -ge 2 ]] || die "--domain требует значение"; DOMAIN_ARG="$2"; shift 2 ;;
       --domain=*)          DOMAIN_ARG="${1#*=}"; shift ;;
       --inner-ip)          [[ $# -ge 2 ]] || die "--inner-ip требует значение"; INNER_ARG="$2"; shift 2 ;;
@@ -110,6 +120,7 @@ parse_args() {
       --no-http)           NO_HTTP=1; shift ;;
       --no-subscription)   NO_SUB=1; shift ;;
       --no-udp)            NO_UDP=1; shift ;;
+      --insecure-inner-ssl) INSECURE_INNER_SSL=1; shift ;;
       --dry-run)           DRY_RUN=1; shift ;;
       --yes|-y)            ASSUME_YES=1; shift ;;
       -h|--help)           usage; exit 0 ;;
@@ -352,12 +363,40 @@ main() {
   local ports_csv="$PORTS_ARG" udp_port="$UDP_PORT_ARG"
   local inner_http_port="$INNER_HTTP_PORT_ARG" inner_sub_port="$INNER_SUB_PORT_ARG"
   local cert="$CERT_ARG" key="$KEY_ARG"
-  local ans enable_http enable_sub
+  local ans enable_http enable_sub tcp_ports="" mode="$MODE_ARG"
 
   if [[ "$DRY_RUN" != "1" && "$EUID" -ne 0 ]]; then
     die "Запустите от root: sudo bash $0"
   fi
   command -v nginx >/dev/null 2>&1 || die "nginx не установлен"
+
+  if [[ -z "$mode" ]]; then
+    if [[ "$ASSUME_YES" == "1" ]]; then
+      mode="vpn"
+    else
+      printf '\nЧто настраиваем?\n'
+      printf '  1) Обычный домен — HTTP/HTTPS-сайт в Incus-контейнере (backend http://IP:80)\n'
+      printf '  2) Домен для VPN-протоколов — stream L4 → Xray + опционально сайт/подписка\n\n'
+      local mode_choice=""
+      while :; do
+        read -r -p "Выбор [1/2] (Enter = 2 — VPN): " mode_choice || true
+        mode_choice="${mode_choice:-2}"
+        case "$mode_choice" in
+          1|site|normal|обычный) mode="site"; break ;;
+          2|vpn) mode="vpn"; break ;;
+          *) warn "Введите 1 или 2" ;;
+        esac
+      done
+    fi
+  fi
+  case "$mode" in
+    site|normal) mode="site" ;;
+    vpn) mode="vpn" ;;
+    *) die "Неизвестный --mode: ${mode} (используйте site или vpn)" ;;
+  esac
+  if [[ "$mode" == "site" && "$NO_HTTP" == "1" ]]; then
+    die "Для --mode site HTTP-проксирование обязательно; уберите --no-http."
+  fi
 
   ask "Домен (публичный, например route-01.example.com)" "${domain:-route-01.example.com}" domain
   valid_domain "$domain" || die "Некорректный домен: ${domain}"
@@ -370,44 +409,54 @@ main() {
     warn "Не удалось разрешить ${inner_ip}; проверьте имя/IP внутреннего контейнера."
   fi
 
-  ask "TCP-порты stream-проброса (запятая; none — без stream)" "${ports_csv:-$DEFAULT_TCP_PORTS}" ports_csv
-  if [[ "$ports_csv" == "none" ]]; then ports_csv=""; fi
-  local tcp_ports=""
-  if [[ -n "$ports_csv" ]]; then
-    parse_ports_csv "$ports_csv" tcp_ports
-  fi
-
-  if [[ "$NO_UDP" == "1" ]]; then
-    udp_port="none"
-  else
-    ask "UDP-порт Hysteria2 (none — не пробрасывать)" "${udp_port:-$DEFAULT_UDP_PORT}" udp_port
-  fi
-  if [[ "$udp_port" == "none" || -z "$udp_port" ]]; then udp_port=""; fi
-  if [[ -n "$udp_port" ]]; then
-    valid_port "$udp_port" || die "Некорректный UDP-порт: ${udp_port}"
-    udp_port=$((10#$udp_port))
-  fi
-
-  if [[ "$NO_HTTP" == "1" ]]; then enable_http="n"; else
-    ask_yes_no "Проксировать HTTP-заглушку/сайт во внутренний контейнер?" "y" enable_http
-  fi
-  if [[ "$enable_http" == "y" ]]; then
-    ask "Внутренний HTTP-порт заглушки" "${inner_http_port:-80}" inner_http_port
+  if [[ "$mode" == "site" ]]; then
+    tcp_ports=""
+    udp_port=""
+    enable_http="y"
+    enable_sub="n"
+    inner_sub_port=""
+    ask "Внутренний HTTP-порт сайта/приложения" "${inner_http_port:-80}" inner_http_port
     valid_port "$inner_http_port" || die "Некорректный внутренний HTTP-порт: ${inner_http_port}"
     inner_http_port=$((10#$inner_http_port))
   else
-    inner_http_port=""
-  fi
+    ask "TCP-порты stream-проброса (запятая; none — без stream)" "${ports_csv:-$DEFAULT_TCP_PORTS}" ports_csv
+    if [[ "$ports_csv" == "none" ]]; then ports_csv=""; fi
+    if [[ -n "$ports_csv" ]]; then
+      parse_ports_csv "$ports_csv" tcp_ports
+    fi
 
-  if [[ "$NO_SUB" == "1" ]]; then enable_sub="n"; else
-    ask_yes_no "Проксировать HTTPS-подписку (/s/) во внутренний контейнер?" "y" enable_sub
-  fi
-  if [[ "$enable_sub" == "y" ]]; then
-    ask "Внутренний HTTPS-порт подписки" "${inner_sub_port:-443}" inner_sub_port
-    valid_port "$inner_sub_port" || die "Некорректный внутренний HTTPS-порт: ${inner_sub_port}"
-    inner_sub_port=$((10#$inner_sub_port))
-  else
-    inner_sub_port=""
+    if [[ "$NO_UDP" == "1" ]]; then
+      udp_port="none"
+    else
+      ask "UDP-порт Hysteria2 (none — не пробрасывать)" "${udp_port:-$DEFAULT_UDP_PORT}" udp_port
+    fi
+    if [[ "$udp_port" == "none" || -z "$udp_port" ]]; then udp_port=""; fi
+    if [[ -n "$udp_port" ]]; then
+      valid_port "$udp_port" || die "Некорректный UDP-порт: ${udp_port}"
+      udp_port=$((10#$udp_port))
+    fi
+
+    if [[ "$NO_HTTP" == "1" ]]; then enable_http="n"; else
+      ask_yes_no "Проксировать HTTP-заглушку/сайт во внутренний контейнер (http://IP:80)?" "y" enable_http
+    fi
+    if [[ "$enable_http" == "y" ]]; then
+      ask "Внутренний HTTP-порт заглушки" "${inner_http_port:-80}" inner_http_port
+      valid_port "$inner_http_port" || die "Некорректный внутренний HTTP-порт: ${inner_http_port}"
+      inner_http_port=$((10#$inner_http_port))
+    else
+      inner_http_port=""
+    fi
+
+    if [[ "$NO_SUB" == "1" ]]; then enable_sub="n"; else
+      ask_yes_no "Проксировать HTTPS-подписку (/s/) во внутренний контейнер?" "y" enable_sub
+    fi
+    if [[ "$enable_sub" == "y" ]]; then
+      ask "Внутренний HTTPS-порт подписки" "${inner_sub_port:-443}" inner_sub_port
+      valid_port "$inner_sub_port" || die "Некорректный внутренний HTTPS-порт: ${inner_sub_port}"
+      inner_sub_port=$((10#$inner_sub_port))
+    else
+      inner_sub_port=""
+    fi
   fi
 
   local need_web=0
@@ -489,9 +538,23 @@ EOF
   fi
 
   if [[ "$need_web" == "1" ]]; then
+    local conn_var="ma_proxy_conn_$(printf '%s' "$domain" | tr '.-' '__')"
+    local inner_ssl_verify
+    if [[ "$INSECURE_INNER_SSL" == "1" ]]; then
+      inner_ssl_verify="        proxy_ssl_verify off;"
+    else
+      inner_ssl_verify="        proxy_ssl_verify on;
+        proxy_ssl_trusted_certificate ${cert};
+        proxy_ssl_verify_depth 3;"
+    fi
     {
       printf '# Managed by ma-proxy-nginx-front.sh for %s\n' "$domain"
       cat <<EOF
+map \$http_upgrade \$${conn_var} {
+    default upgrade;
+    ''      close;
+}
+
 server {
     listen 80;
     listen [::]:80;
@@ -529,11 +592,13 @@ EOF
         proxy_http_version 1.1;
         proxy_ssl_server_name on;
         proxy_ssl_name ${domain};
-        proxy_ssl_verify off;
+${inner_ssl_verify}
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto https;
+        proxy_read_timeout 60s;
+        proxy_send_timeout 60s;
     }
 EOF
       fi
@@ -547,6 +612,14 @@ EOF
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-Host \$host;
+        proxy_set_header X-Forwarded-Port 443;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection \$${conn_var};
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 60s;
+        proxy_send_timeout 60s;
+        client_max_body_size 50m;
     }
 EOF
       else
