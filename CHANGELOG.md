@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.5.3 — 2026-12-23
+
+- `ma-proxy-route-installer.sh` получил режим `--external-tls` для внешнего
+  TLS-терминатора (nginx-прокси): входные `xhttp`, `ws`, `grpc` работают
+  внутри route-контейнера без TLS, без сертификата, nginx и certbot;
+  клиентские ссылки/конфиги используют домен и `--public-port` (по
+  умолчанию 443) с `security=tls`. В интерактивном режиме при отказе от
+  локального SSL можно выбрать этот вариант. Для одновременного xhttp+ws
+  WebSocket получает отдельный path `VLESS_PATH + /ws`.
+- `ma-proxy-nginx-front.sh` научился терминировать TLS и проксировать
+  внутренние Xray WebSocket/gRPC/XHTTP: флаги `--ws-path/--ws-port`,
+  `--grpc-service/--grpc-port`,
+  `--xhttp-path/--xhttp-port/--xhttp-mode` (и соответствующие интерактивные
+  вопросы в VPN-режиме).
+
 ## 1.5.2 — 2026-12-23
 
 - `ma-proxy-route-installer.sh` теперь интерактивный при запуске без

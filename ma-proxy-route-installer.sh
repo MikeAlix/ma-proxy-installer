@@ -27,7 +27,7 @@
 set -Eeuo pipefail
 umask 077
 
-ROUTE_VERSION="1.4.2"
+ROUTE_VERSION="1.5.0"
 
 # ------------------------------ вывод ----------------------------------------
 if [[ -t 1 ]]; then
@@ -62,6 +62,7 @@ XRAY_CONFIG="/usr/local/etc/xray/config.json"
 
 ROUTE_PROTOCOLS=(vision reality xhttp ws grpc)
 ROUTE_TLS_PROTOCOLS=(vision xhttp ws grpc)
+ROUTE_EXTERNAL_PROTOCOLS=(xhttp ws grpc)
 ROUTE_SELECTED=(vision)
 INSTALLED_NOW=""
 INSTALLED=""
@@ -91,6 +92,10 @@ NO_REPUBLISH_SUB=0
 APPLY_ONLY=0
 NO_SSL=0
 SSL_EXPLICIT=0
+EXTERNAL_TLS=0
+EXTERNAL_TLS_ARG=""
+PUBLIC_PORT_ARG=""
+PUBLIC_PORT="${PUBLIC_PORT:-443}"
 TLS_CERT_ARG=""
 TLS_KEY_ARG=""
 IPV6_MODE="${IPV6_MODE:-auto}"
@@ -156,6 +161,8 @@ TLS_READY=0
 VLESS_UUID=""
 VLESS_PATH=""
 GRPC_SERVICE=""
+XHTTP_PATH=""
+WS_PATH=""
 FINGERPRINT="firefox"
 XHTTP_MODE="auto"
 DECOY_TITLE=""
@@ -1194,8 +1201,12 @@ load_state() {
   VLESS_UUID="${VLESS_UUID:-}"
   VLESS_PATH="${VLESS_PATH:-}"
   GRPC_SERVICE="${GRPC_SERVICE:-}"
+  XHTTP_PATH="${XHTTP_PATH:-}"
+  WS_PATH="${WS_PATH:-}"
   FINGERPRINT="${FINGERPRINT:-firefox}"
   XHTTP_MODE="${XHTTP_MODE:-auto}"
+  EXTERNAL_TLS="${EXTERNAL_TLS:-0}"
+  PUBLIC_PORT="${PUBLIC_PORT:-443}"
   DECOY_TITLE="${DECOY_TITLE:-}"
   DECOY_DESCRIPTION="${DECOY_DESCRIPTION:-}"
   DECOY_CUSTOM="${DECOY_CUSTOM:-0}"
@@ -1254,8 +1265,12 @@ save_state() {
     printf 'VLESS_UUID=%q\n' "$VLESS_UUID"
     printf 'VLESS_PATH=%q\n' "$VLESS_PATH"
     printf 'GRPC_SERVICE=%q\n' "$GRPC_SERVICE"
+    printf 'XHTTP_PATH=%q\n' "$XHTTP_PATH"
+    printf 'WS_PATH=%q\n' "$WS_PATH"
     printf 'FINGERPRINT=%q\n' "$FINGERPRINT"
     printf 'XHTTP_MODE=%q\n' "$XHTTP_MODE"
+    printf 'EXTERNAL_TLS=%q\n' "$EXTERNAL_TLS"
+    printf 'PUBLIC_PORT=%q\n' "$PUBLIC_PORT"
     printf 'DECOY_TITLE=%q\n' "$DECOY_TITLE"
     printf 'DECOY_DESCRIPTION=%q\n' "$DECOY_DESCRIPTION"
     printf 'DECOY_CUSTOM=%q\n' "$DECOY_CUSTOM"
@@ -1409,6 +1424,10 @@ ma-proxy-route-installer.sh — автономный установщик вхо
   --ssl                     Устанавливать SSL/nginx/certbot локально (по умолчанию)
   --tls-cert <file>         fullchain сертификат из proxy-контейнера (для --no-ssl)
   --tls-key <file>          privkey сертификат из proxy-контейнера (для --no-ssl)
+  --external-tls            TLS завершает внешний proxy-контейнер (nginx);
+                            внутренние xhttp/ws/grpc работают без TLS,
+                            клиентские ссылки используют домен и --public-port
+  --public-port <n>         Публичный TLS-порт внешнего nginx (по умолчанию 443)
   --apply-only              Не устанавливать/не менять TLS и Xray: только
                             переприменить маршрутизацию и клиентские файлы
   --subscription            Опубликовать локальную подписку по HTTPS (nginx)
@@ -1486,6 +1505,10 @@ parse_route_args() {
       --tls-cert=*)        TLS_CERT_ARG="${1#*=}"; shift ;;
       --tls-key)           [[ $# -ge 2 ]] || die "--tls-key требует значение"; TLS_KEY_ARG="$2"; shift 2 ;;
       --tls-key=*)         TLS_KEY_ARG="${1#*=}"; shift ;;
+      --external-tls|--behind-nginx) EXTERNAL_TLS=1; EXTERNAL_TLS_ARG=1; NO_SSL=1; SSL_EXPLICIT=1; shift ;;
+      --no-external-tls)   EXTERNAL_TLS=0; EXTERNAL_TLS_ARG=0; shift ;;
+      --public-port)       [[ $# -ge 2 ]] || die "--public-port требует значение"; PUBLIC_PORT="$2"; PUBLIC_PORT_ARG="$2"; shift 2 ;;
+      --public-port=*)     PUBLIC_PORT="${1#*=}"; PUBLIC_PORT_ARG="${1#*=}"; shift ;;
       --subscription)      PUBLISH_SUBSCRIPTION=1; shift ;;
       --subscription-only) SUBSCRIPTION_ONLY=1; PUBLISH_SUBSCRIPTION=1; shift ;;
       --subscription-port) [[ $# -ge 2 ]] || die "--subscription-port требует значение"; SUB_PORT_ARG="$2"; shift 2 ;;
@@ -1538,6 +1561,9 @@ validate_route_args() {
     (( 10#$UPSTREAM_PORT_ARG >= 1 && 10#$UPSTREAM_PORT_ARG <= 65535 )) || die "Порт --upstream-port вне диапазона 1..65535"
     UPSTREAM_PORT_ARG=$((10#$UPSTREAM_PORT_ARG))
   fi
+  [[ "$PUBLIC_PORT" =~ ^[0-9]+$ ]] || die "Некорректный --public-port: $PUBLIC_PORT"
+  (( 10#$PUBLIC_PORT >= 1 && 10#$PUBLIC_PORT <= 65535 )) || die "Порт --public-port вне диапазона 1..65535"
+  PUBLIC_PORT=$((10#$PUBLIC_PORT))
 }
 
 select_route_protocols() {
@@ -1552,9 +1578,16 @@ select_route_protocols() {
     # shellcheck disable=SC2206
     base=($INSTALLED)
   fi
+  if [[ "$EXTERNAL_TLS" == "1" ]]; then
+    local -a external_base=()
+    for p in "${base[@]}"; do
+      if [[ " ${ROUTE_EXTERNAL_PROTOCOLS[*]} " == *" ${p} "* ]]; then external_base+=("$p"); fi
+    done
+    base=("${external_base[@]}")
+  fi
   if [[ -n "$PROTOCOLS_ARG" ]]; then
     if [[ "$PROTOCOLS_ARG" == "all" ]]; then
-      wanted=("${ROUTE_PROTOCOLS[@]}")
+      if [[ "$EXTERNAL_TLS" == "1" ]]; then wanted=("${ROUTE_EXTERNAL_PROTOCOLS[@]}"); else wanted=("${ROUTE_PROTOCOLS[@]}"); fi
     else
       IFS=',' read -r -a req <<< "$PROTOCOLS_ARG"
       for item in "${req[@]}"; do
@@ -1576,11 +1609,18 @@ select_route_protocols() {
   elif (( ${#base[@]} > 0 )); then
     ROUTE_SELECTED=("${base[@]}")
   else
-    ROUTE_SELECTED=(vision)
+    if [[ "$EXTERNAL_TLS" == "1" ]]; then
+      ROUTE_SELECTED=("${ROUTE_EXTERNAL_PROTOCOLS[@]}")
+    else
+      ROUTE_SELECTED=(vision)
+    fi
   fi
   (( ${#ROUTE_SELECTED[@]} > 0 )) || die "Не выбран ни один входной протокол"
   for p in "${ROUTE_SELECTED[@]}"; do
     [[ " ${ROUTE_PROTOCOLS[*]} " == *" ${p} "* ]] || die "Неподдерживаемый протокол в state/config: ${p}"
+    if [[ "$EXTERNAL_TLS" == "1" && " ${ROUTE_EXTERNAL_PROTOCOLS[*]} " != *" ${p} "* ]]; then
+      die "--external-tls поддерживает только входные xhttp, ws и grpc. Для ${p} нужен TLS-сертификат в Xray (используйте --no-ssl с сертификатом или локальную установку SSL)."
+    fi
   done
 }
 
@@ -1607,9 +1647,32 @@ resolve_route_domain() {
   fi
 }
 
+route_derive_client_paths() {
+  local pv has_x=0 has_w=0
+  if [[ "$EXTERNAL_TLS" == "1" ]]; then
+    for pv in "${ROUTE_SELECTED[@]}"; do
+      case "$pv" in
+        xhttp) has_x=1 ;;
+        ws) has_w=1 ;;
+      esac
+    done
+    XHTTP_PATH="$VLESS_PATH"
+    WS_PATH="$VLESS_PATH"
+    if [[ "$has_x" == "1" && "$has_w" == "1" ]]; then
+      WS_PATH="${XHTTP_PATH%/}/ws"
+    fi
+  else
+    XHTTP_PATH="$VLESS_PATH"
+    WS_PATH="$VLESS_PATH"
+  fi
+}
+
 route_load_config() {
   load_state
   route_load_route_state
+  if [[ -n "$EXTERNAL_TLS_ARG" ]]; then EXTERNAL_TLS="$EXTERNAL_TLS_ARG"; fi
+  if [[ -n "$PUBLIC_PORT_ARG" ]]; then PUBLIC_PORT="$PUBLIC_PORT_ARG"; fi
+  if [[ "$EXTERNAL_TLS" == "1" ]]; then NO_SSL=1; fi
 
   local interactive=0
   if [[ -t 0 && -t 1 && "${ASSUME_YES:-0}" != "1" && "${APPLY_ONLY:-0}" != "1" ]]; then
@@ -1692,6 +1755,19 @@ route_load_config() {
 
   if [[ "$interactive" == "1" ]]; then
     local default_protocols="${INSTALLED:-vision}"
+    if [[ "$EXTERNAL_TLS" == "1" ]]; then
+      local _filtered=() _p
+      if [[ -n "$INSTALLED" ]]; then
+        for _p in $INSTALLED; do
+          if [[ " ${ROUTE_EXTERNAL_PROTOCOLS[*]} " == *" ${_p} "* ]]; then _filtered+=("$_p"); fi
+        done
+      fi
+      if (( ${#_filtered[@]} > 0 )); then
+        default_protocols="${_filtered[*]}"
+      else
+        default_protocols="${ROUTE_EXTERNAL_PROTOCOLS[*]}"
+      fi
+    fi
     default_protocols="${default_protocols// /,}"
     if [[ -z "$PROTOCOLS_ARG" ]]; then
       route_ask "Входные протоколы (vision,reality,xhttp,ws,grpc или all)" "$default_protocols" PROTOCOLS_ARG
@@ -1737,6 +1813,29 @@ route_load_config() {
   fi
 
   select_route_protocols
+  if [[ "$EXTERNAL_TLS" == "1" ]]; then
+    local has_xhttp_path=0 has_ws_path=0
+    for tp in "${ROUTE_SELECTED[@]}"; do
+      case "$tp" in
+        xhttp) has_xhttp_path=1 ;;
+        ws) has_ws_path=1 ;;
+      esac
+    done
+    if [[ -z "$XHTTP_PATH" ]]; then XHTTP_PATH="$VLESS_PATH"; fi
+    if [[ -z "$WS_PATH" ]]; then
+      if [[ "$has_xhttp_path" == "1" && "$has_ws_path" == "1" ]]; then
+        WS_PATH="${VLESS_PATH%/}/ws"
+      else
+        WS_PATH="$VLESS_PATH"
+      fi
+    fi
+    if [[ "$has_xhttp_path" == "1" && "$has_ws_path" == "1" && "$WS_PATH" == "$XHTTP_PATH" ]]; then
+      WS_PATH="${XHTTP_PATH%/}/ws"
+    fi
+  else
+    XHTTP_PATH="$VLESS_PATH"
+    WS_PATH="$VLESS_PATH"
+  fi
   resolve_route_domain 1
   route_normalize_validate_ports
 
@@ -1745,11 +1844,32 @@ route_load_config() {
     if [[ " ${ROUTE_TLS_PROTOCOLS[*]} " == *" ${tp} "* ]]; then need_tls_check=1; fi
   done
   if [[ "$PUBLISH_SUBSCRIPTION" == "1" || -f "$SUB_STATE" ]]; then need_tls_check=1; fi
-  if [[ "$interactive" == "1" && "$SSL_EXPLICIT" != "1" && "$need_tls_check" == "1" ]]; then
+  if [[ "$EXTERNAL_TLS" != "1" && "$interactive" == "1" && "$SSL_EXPLICIT" != "1" && "$need_tls_check" == "1" ]]; then
     route_ask_yes_no "Устанавливать SSL (nginx/certbot) в этом контейнере? (n — SSL уже на прокси-контейнере)" "y" ssl_choice
-    if [[ "$ssl_choice" == "n" ]]; then NO_SSL=1; fi
+    if [[ "$ssl_choice" == "n" ]]; then
+      NO_SSL=1
+      local all_external=1 ext_choice="n"
+      for tp in "${ROUTE_SELECTED[@]}"; do
+        case "$tp" in
+          xhttp|ws|grpc) ;;
+          *) all_external=0 ;;
+        esac
+      done
+      if [[ "$all_external" == "1" ]]; then
+        route_ask_yes_no "TLS завершается на внешнем proxy-контейнере. Включить внутренние xhttp/ws/grpc без TLS?" "y" ext_choice
+        if [[ "$ext_choice" == "y" ]]; then EXTERNAL_TLS=1; fi
+      else
+        route_ask_yes_no "Внешний TLS без сертификата в Xray поддерживает только xhttp/ws/grpc. Переключить входные протоколы на них?" "y" ext_choice
+        if [[ "$ext_choice" == "y" ]]; then
+          ROUTE_SELECTED=(xhttp ws grpc)
+          EXTERNAL_TLS=1
+        else
+          warn "Для ${ROUTE_SELECTED[*]} нужен сертификат в route-контейнере."
+        fi
+      fi
+    fi
   fi
-  if [[ "$NO_SSL" == "1" && "$need_tls_check" == "1" && "$interactive" == "1" ]]; then
+  if [[ "$NO_SSL" == "1" && "$EXTERNAL_TLS" != "1" && "$need_tls_check" == "1" && "$interactive" == "1" ]]; then
     if [[ -z "$TLS_CERT_ARG" ]]; then
       route_ask "Путь к fullchain сертификата из proxy-контейнера" "${TLS_DIR}/fullchain.pem" TLS_CERT_ARG
     fi
@@ -1757,6 +1877,22 @@ route_load_config() {
       route_ask "Путь к privkey сертификата из proxy-контейнера" "${TLS_DIR}/privkey.pem" TLS_KEY_ARG
     fi
   fi
+  if [[ "$EXTERNAL_TLS" == "1" ]]; then
+    has_xhttp_path=0
+    has_ws_path=0
+    for tp in "${ROUTE_SELECTED[@]}"; do
+      case "$tp" in
+        xhttp) has_xhttp_path=1 ;;
+        ws) has_ws_path=1 ;;
+      esac
+    done
+    if [[ -z "$XHTTP_PATH" ]]; then XHTTP_PATH="$VLESS_PATH"; fi
+    if [[ -z "$WS_PATH" ]]; then WS_PATH="$VLESS_PATH"; fi
+    if [[ "$has_xhttp_path" == "1" && "$has_ws_path" == "1" && "$WS_PATH" == "$XHTTP_PATH" ]]; then
+      WS_PATH="${XHTTP_PATH%/}/ws"
+    fi
+  fi
+  route_normalize_validate_ports
 
   local need_tls=0
   if [[ -n "$DOMAIN" ]]; then
@@ -1850,7 +1986,8 @@ route_normalize_validate_ports() {
 # ------------------------------ Xray inbound --------------------------------
 build_xray_inbounds_json() {
   local -a items=()
-  local p
+  local p no_tls=0
+  if [[ "$EXTERNAL_TLS" == "1" ]]; then no_tls=1; fi
   for p in "$@"; do
     case "$p" in
       vision)
@@ -1876,70 +2013,73 @@ build_xray_inbounds_json() {
         ;;
       xhttp)
         items+=("$(jq -n --arg uuid "$VLESS_UUID" --argjson port "$XHTTP_TLS_PORT" \
-          --arg path "$VLESS_PATH" --arg mode "$XHTTP_MODE" --arg listen "$BIND_ADDR" \
-          --arg cert "${TLS_DIR}/fullchain.pem" --arg key "${TLS_DIR}/privkey.pem" '
+          --arg path "$XHTTP_PATH" --arg mode "$XHTTP_MODE" --arg listen "$BIND_ADDR" \
+          --arg cert "${TLS_DIR}/fullchain.pem" --arg key "${TLS_DIR}/privkey.pem" \
+          --argjson no_tls "$no_tls" '
           {
             "tag": "vless-tls-xhttp",
             "listen": $listen,
             "port": $port,
             "protocol": "vless",
             "settings": {"clients": [{"id": $uuid, "email": "proxy-xhttp"}], "decryption": "none"},
-            "streamSettings": {
-              "network": "xhttp",
-              "security": "tls",
-              "tlsSettings": {
-                "rejectUnknownSni": true,
-                "alpn": ["h2", "http/1.1"],
-                "certificates": [{"certificateFile": $cert, "keyFile": $key}]
-              },
-              "xhttpSettings": {"path": $path, "mode": $mode}
-            },
+            "streamSettings": (
+              if $no_tls == 1 then
+                {"network": "xhttp", "security": "none", "xhttpSettings": {"path": $path, "mode": $mode}}
+              else
+                {"network": "xhttp", "security": "tls",
+                 "tlsSettings": {"rejectUnknownSni": true, "alpn": ["h2", "http/1.1"],
+                                 "certificates": [{"certificateFile": $cert, "keyFile": $key}]},
+                 "xhttpSettings": {"path": $path, "mode": $mode}}
+              end
+            ),
             "sniffing": {"enabled": true, "destOverride": ["http", "tls", "quic"]}
           }')")
         ;;
       ws)
         items+=("$(jq -n --arg uuid "$VLESS_UUID" --argjson port "$WS_PORT" --arg listen "$BIND_ADDR" \
-          --arg path "$VLESS_PATH" \
-          --arg cert "${TLS_DIR}/fullchain.pem" --arg key "${TLS_DIR}/privkey.pem" '
+          --arg path "$WS_PATH" \
+          --arg cert "${TLS_DIR}/fullchain.pem" --arg key "${TLS_DIR}/privkey.pem" \
+          --argjson no_tls "$no_tls" '
           {
             "tag": "vless-tls-ws",
             "listen": $listen,
             "port": $port,
             "protocol": "vless",
             "settings": {"clients": [{"id": $uuid, "email": "proxy-ws"}], "decryption": "none"},
-            "streamSettings": {
-              "network": "ws",
-              "security": "tls",
-              "tlsSettings": {
-                "rejectUnknownSni": true,
-                "alpn": ["http/1.1"],
-                "certificates": [{"certificateFile": $cert, "keyFile": $key}]
-              },
-              "wsSettings": {"path": $path}
-            },
+            "streamSettings": (
+              if $no_tls == 1 then
+                {"network": "ws", "security": "none", "wsSettings": {"path": $path}}
+              else
+                {"network": "ws", "security": "tls",
+                 "tlsSettings": {"rejectUnknownSni": true, "alpn": ["http/1.1"],
+                                 "certificates": [{"certificateFile": $cert, "keyFile": $key}]},
+                 "wsSettings": {"path": $path}}
+              end
+            ),
             "sniffing": {"enabled": true, "destOverride": ["http", "tls", "quic"]}
           }')")
         ;;
       grpc)
         items+=("$(jq -n --arg uuid "$VLESS_UUID" --argjson port "$GRPC_PORT" \
           --arg svc "$GRPC_SERVICE" --arg listen "$BIND_ADDR" \
-          --arg cert "${TLS_DIR}/fullchain.pem" --arg key "${TLS_DIR}/privkey.pem" '
+          --arg cert "${TLS_DIR}/fullchain.pem" --arg key "${TLS_DIR}/privkey.pem" \
+          --argjson no_tls "$no_tls" '
           {
             "tag": "vless-tls-grpc",
             "listen": $listen,
             "port": $port,
             "protocol": "vless",
             "settings": {"clients": [{"id": $uuid, "email": "proxy-grpc"}], "decryption": "none"},
-            "streamSettings": {
-              "network": "grpc",
-              "security": "tls",
-              "tlsSettings": {
-                "rejectUnknownSni": true,
-                "alpn": ["h2"],
-                "certificates": [{"certificateFile": $cert, "keyFile": $key}]
-              },
-              "grpcSettings": {"serviceName": $svc}
-            },
+            "streamSettings": (
+              if $no_tls == 1 then
+                {"network": "grpc", "security": "none", "grpcSettings": {"serviceName": $svc}}
+              else
+                {"network": "grpc", "security": "tls",
+                 "tlsSettings": {"rejectUnknownSni": true, "alpn": ["h2"],
+                                 "certificates": [{"certificateFile": $cert, "keyFile": $key}]},
+                 "grpcSettings": {"serviceName": $svc}}
+              end
+            ),
             "sniffing": {"enabled": true, "destOverride": ["http", "tls", "quic"]}
           }')")
         ;;
@@ -2146,9 +2286,16 @@ write_route_client_files() {
   chmod 700 "$CLIENT_DIR"
   local keys="${CLIENT_DIR}/proxy-keys.txt"
   local readme="${CLIENT_DIR}/README.txt"
-  local stem enc_path link link_host="${DOMAIN:-$PUBLIC_IP}"
+  local stem enc_xhttp_path enc_ws_path link link_host="${DOMAIN:-$PUBLIC_IP}"
   stem=$(subscription_file_stem)
-  enc_path="${VLESS_PATH//\//%2F}"
+  enc_xhttp_path="${XHTTP_PATH//\//%2F}"
+  enc_ws_path="${WS_PATH//\//%2F}"
+  local xhttp_client_port="$XHTTP_TLS_PORT" ws_client_port="$WS_PORT" grpc_client_port="$GRPC_PORT"
+  if [[ "$EXTERNAL_TLS" == "1" ]]; then
+    xhttp_client_port="$PUBLIC_PORT"
+    ws_client_port="$PUBLIC_PORT"
+    grpc_client_port="$PUBLIC_PORT"
+  fi
 
   {
     printf 'route proxy connection keys (keep secret)\n'
@@ -2186,8 +2333,8 @@ EOF
   fi
 
   if is_installed xhttp; then
-    if [[ -n "$VLESS_UUID" && -n "$DOMAIN" && -n "$VLESS_PATH" ]]; then
-      link="vless://${VLESS_UUID}@${link_host}:${XHTTP_TLS_PORT}?encryption=none&security=tls&sni=${DOMAIN}&fp=${FINGERPRINT}&type=xhttp&mode=${XHTTP_MODE}&path=${enc_path}&host=${DOMAIN}#$(proto_node_uri xhttp)"
+    if [[ -n "$VLESS_UUID" && -n "$DOMAIN" && -n "$XHTTP_PATH" ]]; then
+      link="vless://${VLESS_UUID}@${link_host}:${xhttp_client_port}?encryption=none&security=tls&sni=${DOMAIN}&fp=${FINGERPRINT}&type=xhttp&mode=${XHTTP_MODE}&path=${enc_xhttp_path}&host=${DOMAIN}#$(proto_node_uri xhttp)"
       printf '%s\n' "$link" > "${CLIENT_DIR}/vless-xhttp-tls.txt"
       make_qr "$link" "${CLIENT_DIR}/vless-xhttp-tls-qr.png"
       cat > "${CLIENT_DIR}/xray-client-xhttp-tls.json" <<EOF
@@ -2197,14 +2344,14 @@ EOF
   "outbounds": [{
     "tag": "proxy",
     "protocol": "vless",
-    "settings": {"vnext": [{"address": "${link_host}", "port": ${XHTTP_TLS_PORT}, "users": [{"id": "${VLESS_UUID}", "encryption": "none"}]}]},
+    "settings": {"vnext": [{"address": "${link_host}", "port": ${xhttp_client_port}, "users": [{"id": "${VLESS_UUID}", "encryption": "none"}]}]},
     "streamSettings": {
       "network": "xhttp",
       "security": "tls",
       "tlsSettings": {"serverName": "${DOMAIN}", "fingerprint": "${FINGERPRINT}"},
       "xhttpSettings": {
         "host": "${DOMAIN}",
-        "path": "${VLESS_PATH}",
+        "path": "${XHTTP_PATH}",
         "mode": "${XHTTP_MODE}",
         "extra": {
           "xPaddingBytes": "100-1000",
@@ -2221,15 +2368,15 @@ EOF
   }]
 }
 EOF
-      append_key_section "VLESS + TLS + XHTTP (TCP ${XHTTP_TLS_PORT})" "$link" "$keys"
+      append_key_section "VLESS + TLS + XHTTP (TCP ${xhttp_client_port})" "$link" "$keys"
     else
       warn "XHTTP установлен, но не хватает секретов/домена — пропускаю ссылку"
     fi
   fi
 
   if is_installed ws; then
-    if [[ -n "$VLESS_UUID" && -n "$DOMAIN" && -n "$VLESS_PATH" ]]; then
-      link="vless://${VLESS_UUID}@${link_host}:${WS_PORT}?encryption=none&security=tls&sni=${DOMAIN}&fp=${FINGERPRINT}&type=ws&path=${enc_path}&host=${DOMAIN}#$(proto_node_uri ws)"
+    if [[ -n "$VLESS_UUID" && -n "$DOMAIN" && -n "$WS_PATH" ]]; then
+      link="vless://${VLESS_UUID}@${link_host}:${ws_client_port}?encryption=none&security=tls&sni=${DOMAIN}&fp=${FINGERPRINT}&type=ws&path=${enc_ws_path}&host=${DOMAIN}#$(proto_node_uri ws)"
       printf '%s\n' "$link" > "${CLIENT_DIR}/vless-ws-tls.txt"
       make_qr "$link" "${CLIENT_DIR}/vless-ws-tls-qr.png"
       cat > "${CLIENT_DIR}/xray-client-ws.json" <<EOF
@@ -2239,17 +2386,17 @@ EOF
   "outbounds": [{
     "tag": "proxy",
     "protocol": "vless",
-    "settings": {"vnext": [{"address": "${link_host}", "port": ${WS_PORT}, "users": [{"id": "${VLESS_UUID}", "encryption": "none"}]}]},
+    "settings": {"vnext": [{"address": "${link_host}", "port": ${ws_client_port}, "users": [{"id": "${VLESS_UUID}", "encryption": "none"}]}]},
     "streamSettings": {
       "network": "ws",
       "security": "tls",
       "tlsSettings": {"serverName": "${DOMAIN}", "fingerprint": "${FINGERPRINT}"},
-      "wsSettings": {"path": "${VLESS_PATH}"}
+      "wsSettings": {"path": "${WS_PATH}"}
     }
   }]
 }
 EOF
-      append_key_section "VLESS + TLS + WebSocket (TCP ${WS_PORT})" "$link" "$keys"
+      append_key_section "VLESS + TLS + WebSocket (TCP ${ws_client_port})" "$link" "$keys"
     else
       warn "WebSocket установлен, но не хватает секретов/домена — пропускаю ссылку"
     fi
@@ -2257,7 +2404,7 @@ EOF
 
   if is_installed grpc; then
     if [[ -n "$VLESS_UUID" && -n "$DOMAIN" && -n "$GRPC_SERVICE" ]]; then
-      link="vless://${VLESS_UUID}@${link_host}:${GRPC_PORT}?encryption=none&security=tls&sni=${DOMAIN}&fp=${FINGERPRINT}&type=grpc&serviceName=${GRPC_SERVICE}#$(proto_node_uri grpc)"
+      link="vless://${VLESS_UUID}@${link_host}:${grpc_client_port}?encryption=none&security=tls&sni=${DOMAIN}&fp=${FINGERPRINT}&type=grpc&serviceName=${GRPC_SERVICE}#$(proto_node_uri grpc)"
       printf '%s\n' "$link" > "${CLIENT_DIR}/vless-grpc-tls.txt"
       make_qr "$link" "${CLIENT_DIR}/vless-grpc-tls-qr.png"
       cat > "${CLIENT_DIR}/xray-client-grpc.json" <<EOF
@@ -2267,7 +2414,7 @@ EOF
   "outbounds": [{
     "tag": "proxy",
     "protocol": "vless",
-    "settings": {"vnext": [{"address": "${link_host}", "port": ${GRPC_PORT}, "users": [{"id": "${VLESS_UUID}", "encryption": "none"}]}]},
+    "settings": {"vnext": [{"address": "${link_host}", "port": ${grpc_client_port}, "users": [{"id": "${VLESS_UUID}", "encryption": "none"}]}]},
     "streamSettings": {
       "network": "grpc",
       "security": "tls",
@@ -2277,7 +2424,7 @@ EOF
   }]
 }
 EOF
-      append_key_section "VLESS + TLS + gRPC (TCP ${GRPC_PORT})" "$link" "$keys"
+      append_key_section "VLESS + TLS + gRPC (TCP ${grpc_client_port})" "$link" "$keys"
     else
       warn "gRPC установлен, но не хватает секретов/домена — пропускаю ссылку"
     fi
@@ -2367,7 +2514,17 @@ route_print_summary() {
     parts+="${p}:${port} "
   done
   ok "route-узел готов"
-  printf '  Входные протоколы: %s\n' "${parts% }"
+  if [[ "$EXTERNAL_TLS" == "1" ]]; then
+    printf '  Входные протоколы: %s (TLS завершается на внешнем proxy-контейнере: %s:%s)\n' "${ROUTE_SELECTED[*]}" "$DOMAIN" "$PUBLIC_PORT"
+    printf '  Внутренние Xray-порты: %s\n' "${parts% }"
+    printf '  Для nginx-фронта: '
+    if is_installed ws; then printf -- '--ws-path %s --ws-port %s ' "$WS_PATH" "$WS_PORT"; fi
+    if is_installed xhttp; then printf -- '--xhttp-path %s --xhttp-port %s --xhttp-mode %s ' "$XHTTP_PATH" "$XHTTP_TLS_PORT" "$XHTTP_MODE"; fi
+    if is_installed grpc; then printf -- '--grpc-service %s --grpc-port %s ' "$GRPC_SERVICE" "$GRPC_PORT"; fi
+    printf '\n'
+  else
+    printf '  Входные протоколы: %s\n' "${parts% }"
+  fi
   printf '  Домен: %s\n' "${DOMAIN:-не используется}"
   printf '  Выход в интернет: %s -> %s:%s (flow: %s, SNI: %s)\n' \
     "$(upstream_proto_label "$UPSTREAM_PROTOCOL")" "$UPSTREAM_HOST" "$UPSTREAM_PORT" "${UPSTREAM_FLOW:-none}" "$UPSTREAM_SNI"
@@ -2492,6 +2649,7 @@ route_main() {
   fi
 
   route_load_config
+  route_derive_client_paths
 
   if [[ "$APPLY_ONLY" == "1" ]]; then
     [[ -f "$STATE_FILE" ]] || die "Нет ${STATE_FILE}: сначала выполните установку без --apply-only"
@@ -2501,7 +2659,7 @@ route_main() {
     [[ -n "$PUBLIC_IP" ]] || die "Не удалось определить/загрузить внешний IPv4. Укажите --public-ip."
     detect_ipv6
     [[ -f "$XRAY_CONFIG" ]] || die "Нет ${XRAY_CONFIG}; сначала выполните установку без --apply-only"
-    if [[ " ${ROUTE_SELECTED[*]} " == *" vision "* || " ${ROUTE_SELECTED[*]} " == *" xhttp "* || " ${ROUTE_SELECTED[*]} " == *" ws "* || " ${ROUTE_SELECTED[*]} " == *" grpc "* ]]; then
+    if [[ "$EXTERNAL_TLS" != "1" && ( " ${ROUTE_SELECTED[*]} " == *" vision "* || " ${ROUTE_SELECTED[*]} " == *" xhttp "* || " ${ROUTE_SELECTED[*]} " == *" ws "* || " ${ROUTE_SELECTED[*]} " == *" grpc "* ) ]]; then
       [[ -s "${TLS_DIR}/fullchain.pem" && -s "${TLS_DIR}/privkey.pem" ]] || die "Нет сертификата в ${TLS_DIR}; сначала выполните установку без --apply-only"
     fi
     info "Режим --apply-only: только маршрутизация Xray и клиентские файлы"
@@ -2538,8 +2696,11 @@ route_main() {
   fi
   ensure_tls_group
   ensure_route_secrets
+  route_derive_client_paths
   if [[ "$need_tls" == "1" ]]; then
-    if [[ "$NO_SSL" == "1" ]]; then
+    if [[ "$EXTERNAL_TLS" == "1" ]]; then
+      info "TLS завершается на внешнем proxy-контейнере: ${DOMAIN}:${PUBLIC_PORT}; внутренние xhttp/ws/grpc работают без TLS"
+    elif [[ "$NO_SSL" == "1" ]]; then
       info "SSL/nginx не устанавливаются (--no-ssl): используются сертификаты из proxy-контейнера"
       route_prepare_external_tls
     else

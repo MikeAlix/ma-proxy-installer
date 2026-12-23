@@ -19,7 +19,7 @@
 set -Eeuo pipefail
 umask 022
 
-VERSION="1.3.0"
+VERSION="1.4.0"
 
 if [[ -t 1 ]]; then
   C_RED=$'\e[31m'; C_GREEN=$'\e[32m'; C_YELLOW=$'\e[33m'
@@ -47,6 +47,13 @@ INNER_SUB_PORT_ARG=""
 CERT_ARG=""
 KEY_ARG=""
 EMAIL_ARG=""
+WS_PATH_ARG=""
+WS_PORT_ARG=""
+GRPC_SERVICE_ARG=""
+GRPC_PORT_ARG=""
+XHTTP_PATH_ARG=""
+XHTTP_PORT_ARG=""
+XHTTP_MODE_ARG=""
 NO_HTTP=0
 NO_SUB=0
 NO_UDP=0
@@ -79,6 +86,13 @@ Incus-контейнером с Xray/MA Proxy.
   --no-subscription         Не проксировать HTTPS-подписку
   --no-udp                  Не пробрасывать Hysteria2 UDP
   --insecure-inner-ssl      Не проверять сертификат внутреннего nginx для /s/
+  --ws-path <path>          WebSocket path для внутреннего Xray (TLS завершает nginx)
+  --ws-port <n>             Внутренний порт WebSocket Xray (по умолчанию 8451)
+  --grpc-service <name>     gRPC serviceName для внутреннего Xray
+  --grpc-port <n>           Внутренний порт gRPC Xray (по умолчанию 8452)
+  --xhttp-path <path>       XHTTP path для внутреннего Xray
+  --xhttp-port <n>          Внутренний порт XHTTP Xray (по умолчанию 8448)
+  --xhttp-mode <mode>       XHTTP mode (auto/packet-up/stream-up; по умолчанию auto)
   --cert <file>             fullchain сертификата (по умолчанию LE-путь)
   --key <file>              privkey сертификата
   --email <e>               Email для Let's Encrypt (если будет выпускаться сертификат)
@@ -123,6 +137,20 @@ parse_args() {
       --no-subscription)   NO_SUB=1; shift ;;
       --no-udp)            NO_UDP=1; shift ;;
       --insecure-inner-ssl) INSECURE_INNER_SSL=1; shift ;;
+      --ws-path)           [[ $# -ge 2 ]] || die "--ws-path требует значение"; WS_PATH_ARG="$2"; shift 2 ;;
+      --ws-path=*)         WS_PATH_ARG="${1#*=}"; shift ;;
+      --ws-port)           [[ $# -ge 2 ]] || die "--ws-port требует значение"; WS_PORT_ARG="$2"; shift 2 ;;
+      --ws-port=*)         WS_PORT_ARG="${1#*=}"; shift ;;
+      --grpc-service)      [[ $# -ge 2 ]] || die "--grpc-service требует значение"; GRPC_SERVICE_ARG="$2"; shift 2 ;;
+      --grpc-service=*)    GRPC_SERVICE_ARG="${1#*=}"; shift ;;
+      --grpc-port)         [[ $# -ge 2 ]] || die "--grpc-port требует значение"; GRPC_PORT_ARG="$2"; shift 2 ;;
+      --grpc-port=*)       GRPC_PORT_ARG="${1#*=}"; shift ;;
+      --xhttp-path)        [[ $# -ge 2 ]] || die "--xhttp-path требует значение"; XHTTP_PATH_ARG="$2"; shift 2 ;;
+      --xhttp-path=*)      XHTTP_PATH_ARG="${1#*=}"; shift ;;
+      --xhttp-port)        [[ $# -ge 2 ]] || die "--xhttp-port требует значение"; XHTTP_PORT_ARG="$2"; shift 2 ;;
+      --xhttp-port=*)      XHTTP_PORT_ARG="${1#*=}"; shift ;;
+      --xhttp-mode)        [[ $# -ge 2 ]] || die "--xhttp-mode требует значение"; XHTTP_MODE_ARG="$2"; shift 2 ;;
+      --xhttp-mode=*)      XHTTP_MODE_ARG="${1#*=}"; shift ;;
       --dry-run)           DRY_RUN=1; shift ;;
       --yes|-y)            ASSUME_YES=1; shift ;;
       -h|--help)           usage; exit 0 ;;
@@ -188,6 +216,14 @@ valid_domain() {
 valid_port() {
   local p="$1"
   [[ "$p" =~ ^[0-9]+$ ]] && (( 10#$p >= 1 && 10#$p <= 65535 ))
+}
+
+valid_http_path() {
+  [[ "$1" =~ ^/[A-Za-z0-9._~/-]*$ ]]
+}
+
+valid_grpc_service() {
+  [[ "$1" =~ ^[A-Za-z0-9._-]+$ ]]
 }
 
 ensure_nginx_installed() {
@@ -393,6 +429,9 @@ main() {
   local domain="$DOMAIN_ARG" inner_ip="$INNER_ARG"
   local ports_csv="$PORTS_ARG" udp_port="$UDP_PORT_ARG"
   local inner_http_port="$INNER_HTTP_PORT_ARG" inner_sub_port="$INNER_SUB_PORT_ARG"
+  local ws_path="$WS_PATH_ARG" ws_port="$WS_PORT_ARG"
+  local grpc_service="$GRPC_SERVICE_ARG" grpc_port="$GRPC_PORT_ARG"
+  local xhttp_path="$XHTTP_PATH_ARG" xhttp_port="$XHTTP_PORT_ARG" xhttp_mode="$XHTTP_MODE_ARG"
   local cert="$CERT_ARG" key="$KEY_ARG"
   local ans enable_http enable_sub tcp_ports="" mode="$MODE_ARG"
 
@@ -488,10 +527,46 @@ main() {
     else
       inner_sub_port=""
     fi
+
+    ask "WebSocket path для внутреннего Xray (Enter — не проксировать)" "$ws_path" ws_path
+    if [[ -n "$ws_path" ]]; then
+      valid_http_path "$ws_path" || die "Некорректный --ws-path: ${ws_path} (должен начинаться с /)"
+      ask "Внутренний порт WebSocket Xray" "${ws_port:-8451}" ws_port
+      valid_port "$ws_port" || die "Некорректный --ws-port: ${ws_port}"
+      ws_port=$((10#$ws_port))
+    fi
+    ask "gRPC serviceName для внутреннего Xray (Enter — не проксировать)" "$grpc_service" grpc_service
+    if [[ -n "$grpc_service" ]]; then
+      valid_grpc_service "$grpc_service" || die "Некорректный --grpc-service: ${grpc_service}"
+      ask "Внутренний порт gRPC Xray" "${grpc_port:-8452}" grpc_port
+      valid_port "$grpc_port" || die "Некорректный --grpc-port: ${grpc_port}"
+      grpc_port=$((10#$grpc_port))
+    fi
+    ask "XHTTP path для внутреннего Xray (Enter — не проксировать)" "$xhttp_path" xhttp_path
+    if [[ -n "$xhttp_path" ]]; then
+      valid_http_path "$xhttp_path" || die "Некорректный --xhttp-path: ${xhttp_path} (должен начинаться с /)"
+      ask "Внутренний порт XHTTP Xray" "${xhttp_port:-8448}" xhttp_port
+      valid_port "$xhttp_port" || die "Некорректный --xhttp-port: ${xhttp_port}"
+      xhttp_port=$((10#$xhttp_port))
+      ask "XHTTP mode (auto/packet-up/stream-up)" "${xhttp_mode:-auto}" xhttp_mode
+      case "$xhttp_mode" in
+        auto|packet-up|stream-up) ;;
+        *) die "Некорректный --xhttp-mode: ${xhttp_mode} (доступны auto, packet-up, stream-up)" ;;
+      esac
+    fi
   fi
 
   local need_web=0
   if [[ "$enable_http" == "y" || "$enable_sub" == "y" ]]; then need_web=1; fi
+  if [[ -n "$ws_path" || -n "$grpc_service" || -n "$xhttp_path" ]]; then
+    [[ "$need_web" == "1" ]] || die "Для WebSocket/gRPC/XHTTP reverse proxy нужен HTTPS-сайт (не отключайте одновременно HTTP и подписку)."
+  fi
+  if [[ "$ws_path" == "/" || "$xhttp_path" == "/" ]]; then
+    die "Путь WebSocket/XHTTP не может быть '/': он перекроет location / сайта."
+  fi
+  if [[ -n "$ws_path" && -n "$xhttp_path" && "$ws_path" == "$xhttp_path" ]]; then
+    die "WebSocket и XHTTP не могут использовать один и тот же path: ${ws_path}. Укажите разные --ws-path и --xhttp-path."
+  fi
 
   if [[ "$need_web" == "1" ]]; then
     local le_cert="/etc/letsencrypt/live/${domain}/fullchain.pem"
@@ -640,6 +715,53 @@ ${inner_ssl_verify}
         proxy_set_header X-Forwarded-Proto https;
         proxy_read_timeout 60s;
         proxy_send_timeout 60s;
+}
+EOF
+      fi
+      if [[ -n "$ws_path" ]]; then
+        cat <<EOF
+
+    location ^~ ${ws_path} {
+        proxy_pass http://${inner_ip}:${ws_port};
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection \$${conn_var};
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_buffering off;
+    }
+EOF
+      fi
+      if [[ -n "$grpc_service" ]]; then
+        cat <<EOF
+
+    location ^~ /${grpc_service} {
+        grpc_pass grpc://${inner_ip}:${grpc_port};
+        grpc_set_header Host \$host;
+        grpc_set_header X-Real-IP \$remote_addr;
+        grpc_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        grpc_set_header X-Forwarded-Proto https;
+        grpc_read_timeout 3600s;
+        grpc_send_timeout 3600s;
+    }
+EOF
+      fi
+      if [[ -n "$xhttp_path" ]]; then
+        cat <<EOF
+
+    location ^~ ${xhttp_path} {
+        # XHTTP работает через HTTP/2; grpc_pass передаёт поток без HTTP/1.1-буферизации.
+        grpc_pass grpc://${inner_ip}:${xhttp_port};
+        grpc_set_header Host \$host;
+        grpc_set_header X-Real-IP \$remote_addr;
+        grpc_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        grpc_set_header X-Forwarded-Proto https;
+        grpc_read_timeout 3600s;
+        grpc_send_timeout 3600s;
     }
 EOF
       fi
@@ -752,6 +874,15 @@ EOF
     printf '  HTTP-сайт: %s -> %s:%s\n' "$domain" "$inner_ip" "${inner_http_port:-—}"
     if [[ "$enable_sub" == "y" ]]; then
       printf '  Подписка: https://%s/s/... -> https://%s:%s/s/...\n' "$domain" "$inner_ip" "$inner_sub_port"
+    fi
+    if [[ -n "$ws_path" ]]; then
+      printf '  WebSocket: https://%s%s -> http://%s:%s (TLS завершается на этом nginx)\n' "$domain" "$ws_path" "$inner_ip" "$ws_port"
+    fi
+    if [[ -n "$grpc_service" ]]; then
+      printf '  gRPC: %s -> grpc://%s:%s (TLS завершается на этом nginx)\n' "$grpc_service" "$inner_ip" "$grpc_port"
+    fi
+    if [[ -n "$xhttp_path" ]]; then
+      printf '  XHTTP: https://%s%s -> grpc://%s:%s (TLS завершается на этом nginx)\n' "$domain" "$xhttp_path" "$inner_ip" "$xhttp_port"
     fi
     printf '  Файл: %s\n' "$site_file"
   fi

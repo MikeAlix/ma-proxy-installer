@@ -579,6 +579,45 @@ protocol-specific параметры (REALITY pbk/sid, XHTTP/WS path, gRPC servi
 Флаг `--ssl` явно включает локальную установку SSL; по умолчанию она
 включена.
 
+### Внешний TLS: WebSocket/gRPC/XHTTP без TLS внутри route-контейнера
+
+Если TLS полностью терминируется на внешнем nginx-контейнере, а внутрь
+нужно передавать обычный HTTP/2-трафик, используйте `--external-tls`:
+
+```bash
+sudo bash ma-proxy-route-installer.sh --external-tls \
+  --protocols xhttp,ws,grpc --domain route-02.example.com ...
+```
+
+В этом режиме:
+
+- поддерживаются только входные `xhttp`, `ws`, `grpc` (`--protocols all`
+  в нём означает именно их); `vision`/`reality` не входят;
+- route-контейнер не устанавливает nginx/certbot и не требует сертификата;
+  Xray слушает внутренние порты `8448` (xhttp), `8451` (ws), `8452` (grpc)
+  без TLS;
+- клиентские ссылки/конфиги используют домен и `--public-port` (по
+  умолчанию `443`) с `security=tls`, то есть клиент подключается по
+  HTTPS/WSS к внешнему nginx;
+- nginx-фронт (`ma-proxy-nginx-front.sh`) терминирует TLS и проксирует:
+  WebSocket — через `proxy_pass` с Upgrade, gRPC и XHTTP — через
+  `grpc_pass` на внутренние порты Xray;
+- если одновременно выбраны `xhttp` и `ws`, route-установщик сам разводит
+  пути: XHTTP использует `VLESS_PATH`, WebSocket — `VLESS_PATH + /ws`.
+
+После установки route-скрипт печатает готовые флаги для внешнего nginx,
+например:
+
+```text
+Для nginx-фронта: --ws-path /abc123 --ws-port 8451 --grpc-service grpc-... --grpc-port 8452 --xhttp-path /abc123 --xhttp-port 8448 --xhttp-mode auto
+```
+
+Передайте их при запуске `ma-proxy-nginx-front.sh` (в интерактивном режиме
+он сам спросит пути/порты WebSocket, gRPC и XHTTP). Публичный `443/tcp`
+должен вести на nginx-контейнер; внутренние `8448/8451/8452` наружу
+открывать не нужно. HTTPS-подписка из route-контейнера в этом режиме
+локально не публикуется (её должен обслуживать внешний proxy-контейнер).
+
 Поддерживаемые входные протоколы (клиент → route-узел):
 
 | Протокол | `--protocols` | Порт по умолчанию | Домен/сертификат |
@@ -732,6 +771,14 @@ VPN-протоколы **нельзя** проксировать как обыч
 их TLS-поток должен проходить до Xray без расшифровки на внешнем nginx,
 поэтому для режима `vpn` используются `stream`-порты `8444–8452`.
 
+Исключение — **WebSocket/gRPC/XHTTP за nginx с TLS-терминацией**: их можно
+запустить в route-контейнере без TLS (`ma-proxy-route-installer.sh
+--external-tls`) и проксировать с внешнего nginx через HTTP/2/WebSocket.
+Для этого в `--mode vpn` доступны флаги `--ws-path`, `--ws-port`,
+`--grpc-service`, `--grpc-port`, `--xhttp-path`, `--xhttp-port`,
+`--xhttp-mode` (см. раздел о внешнем TLS выше). Vision/TLS так
+проксировать нельзя.
+
 Дополнительно скрипт спросит:
 
 - публичный домен (например `route-01.web-zapravka.ru`);
@@ -761,7 +808,8 @@ VPN-протоколы **нельзя** проксировать как обыч
 откатываются. Есть `--dry-run` (только показать конфиги), `--yes` и флаги
 `--domain`, `--inner-ip`, `--ports`, `--udp-port`, `--http-port`,
 `--subscription-port`, `--cert`, `--key`, `--no-http`, `--no-subscription`,
-`--no-udp` — подробности в `--help`.
+`--no-udp`, `--ws-path`, `--ws-port`, `--grpc-service`, `--grpc-port`,
+`--xhttp-path`, `--xhttp-port`, `--xhttp-mode` — подробности в `--help`.
 
 Если `nginx` отсутствует, скрипт предложит установить `nginx` и
 `libnginx-mod-stream` через `apt-get` (для неинтерактивного запуска — с `--yes`).
