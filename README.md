@@ -618,6 +618,31 @@ sudo bash ma-proxy-route-installer.sh --external-tls \
 открывать не нужно. HTTPS-подписка из route-контейнера в этом режиме
 локально не публикуется (её должен обслуживать внешний proxy-контейнер).
 
+Для автоматической настройки route-скрипт также создаёт:
+
+- `/etc/ma-proxy-route-installer/nginx-external-tls.env`
+- `/root/ma-proxy-route-client/nginx-external-tls.env` (копия для переноса)
+
+В этом файле — домен, `PUBLIC_PORT`, список установленных входных
+протоколов, `WS_PATH`/`WS_PORT`, `GRPC_SERVICE`/`GRPC_PORT`,
+`XHTTP_PATH`/`XHTTP_TLS_PORT`/`XHTTP_MODE`. Перенесите файл (или
+смонтируйте каталог) в proxy-контейнер и запустите:
+
+```bash
+sudo bash ma-proxy-nginx-front.sh --mode vpn \
+  --inner-ip 10.10.10.20 \
+  --route-state /root/ma-proxy-route-client/nginx-external-tls.env \
+  --yes
+```
+
+nginx-скрипт сам подставит домен, все пути/порты/сервисы и создаст
+`location` только для реально установленных протоколов. Если файл лежит
+по стандартному пути (`/etc/ma-proxy-route-installer/state.env` или
+`/root/ma-proxy-route-client/nginx-external-tls.env`) в nginx-контейнере,
+`--route-state` можно не указывать. Внутренний IP route-контейнера
+по-прежнему задаётся `--inner-ip` или вопросом. Без файла остаются
+прежние ручные флаги и интерактивные вопросы.
+
 Поддерживаемые входные протоколы (клиент → route-узел):
 
 | Протокол | `--protocols` | Порт по умолчанию | Домен/сертификат |
@@ -809,7 +834,8 @@ VPN-протоколы **нельзя** проксировать как обыч
 `--domain`, `--inner-ip`, `--ports`, `--udp-port`, `--http-port`,
 `--subscription-port`, `--cert`, `--key`, `--no-http`, `--no-subscription`,
 `--no-udp`, `--ws-path`, `--ws-port`, `--grpc-service`, `--grpc-port`,
-`--xhttp-path`, `--xhttp-port`, `--xhttp-mode` — подробности в `--help`.
+`--xhttp-path`, `--xhttp-port`, `--xhttp-mode`, `--route-state` — подробности
+в `--help`.
 
 Если `nginx` отсутствует, скрипт предложит установить `nginx` и
 `libnginx-mod-stream` через `apt-get` (для неинтерактивного запуска — с `--yes`).

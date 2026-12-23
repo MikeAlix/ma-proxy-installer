@@ -19,7 +19,7 @@
 set -Eeuo pipefail
 umask 022
 
-VERSION="1.4.0"
+VERSION="1.4.1"
 
 if [[ -t 1 ]]; then
   C_RED=$'\e[31m'; C_GREEN=$'\e[32m'; C_YELLOW=$'\e[33m'
@@ -54,6 +54,7 @@ GRPC_PORT_ARG=""
 XHTTP_PATH_ARG=""
 XHTTP_PORT_ARG=""
 XHTTP_MODE_ARG=""
+ROUTE_STATE_ARG=""
 NO_HTTP=0
 NO_SUB=0
 NO_UDP=0
@@ -93,6 +94,9 @@ Incus-контейнером с Xray/MA Proxy.
   --xhttp-path <path>       XHTTP path для внутреннего Xray
   --xhttp-port <n>          Внутренний порт XHTTP Xray (по умолчанию 8448)
   --xhttp-mode <mode>       XHTTP mode (auto/packet-up/stream-up; по умолчанию auto)
+  --route-state <file>      Готовый env-файл от route-установщика
+                            (nginx-external-tls.env или state.env): автоматически
+                            взять домен, WebSocket/gRPC/XHTTP paths, сервисы и порты
   --cert <file>             fullchain сертификата (по умолчанию LE-путь)
   --key <file>              privkey сертификата
   --email <e>               Email для Let's Encrypt (если будет выпускаться сертификат)
@@ -151,6 +155,8 @@ parse_args() {
       --xhttp-port=*)      XHTTP_PORT_ARG="${1#*=}"; shift ;;
       --xhttp-mode)        [[ $# -ge 2 ]] || die "--xhttp-mode требует значение"; XHTTP_MODE_ARG="$2"; shift 2 ;;
       --xhttp-mode=*)      XHTTP_MODE_ARG="${1#*=}"; shift ;;
+      --route-state)       [[ $# -ge 2 ]] || die "--route-state требует значение"; ROUTE_STATE_ARG="$2"; shift 2 ;;
+      --route-state=*)     ROUTE_STATE_ARG="${1#*=}"; shift ;;
       --dry-run)           DRY_RUN=1; shift ;;
       --yes|-y)            ASSUME_YES=1; shift ;;
       -h|--help)           usage; exit 0 ;;
@@ -433,6 +439,9 @@ main() {
   local ws_path="$WS_PATH_ARG" ws_port="$WS_PORT_ARG"
   local grpc_service="$GRPC_SERVICE_ARG" grpc_port="$GRPC_PORT_ARG"
   local xhttp_path="$XHTTP_PATH_ARG" xhttp_port="$XHTTP_PORT_ARG" xhttp_mode="$XHTTP_MODE_ARG"
+  local route_state_file="${ROUTE_STATE_ARG:-}" route_state_loaded=0 route_external=0
+  local route_domain="" route_installed="" route_ws_path="" route_ws_port=""
+  local route_grpc_service="" route_grpc_port="" route_xhttp_path="" route_xhttp_port="" route_xhttp_mode=""
   local cert="$CERT_ARG" key="$KEY_ARG"
   local ans enable_http enable_sub tcp_ports="" mode="$MODE_ARG"
 
@@ -467,6 +476,48 @@ main() {
   esac
   if [[ "$mode" == "site" && "$NO_HTTP" == "1" ]]; then
     die "Для --mode site HTTP-проксирование обязательно; уберите --no-http."
+  fi
+
+  if [[ -z "$route_state_file" ]]; then
+    local candidate
+    for candidate in "/etc/ma-proxy-route-installer/state.env" "/root/ma-proxy-route-client/nginx-external-tls.env"; do
+      if [[ -f "$candidate" ]]; then route_state_file="$candidate"; break; fi
+    done
+  fi
+  if [[ -n "$route_state_file" ]]; then
+    [[ -f "$route_state_file" ]] || die "Файл --route-state не найден: ${route_state_file}"
+    # shellcheck disable=SC1090
+    source "$route_state_file" || die "Не удалось прочитать ${route_state_file}"
+    route_external="${EXTERNAL_TLS:-0}"
+    route_domain="${DOMAIN:-}"
+    route_installed="${INSTALLED:-}"
+    route_ws_path="${WS_PATH:-}"
+    route_ws_port="${WS_PORT:-}"
+    route_grpc_service="${GRPC_SERVICE:-}"
+    route_grpc_port="${GRPC_PORT:-}"
+    route_xhttp_path="${XHTTP_PATH:-}"
+    route_xhttp_port="${XHTTP_TLS_PORT:-}"
+    route_xhttp_mode="${XHTTP_MODE:-}"
+    if [[ "$route_external" == "1" && "$mode" == "vpn" ]]; then
+      route_state_loaded=1
+      if [[ -z "$domain" && -n "$route_domain" ]]; then domain="$route_domain"; fi
+      if [[ -z "$ws_path" && "$route_installed" == *"ws"* ]]; then
+        if [[ -n "$route_ws_path" ]]; then ws_path="$route_ws_path"; elif [[ -n "${VLESS_PATH:-}" ]]; then
+          if [[ "$route_installed" == *"xhttp"* ]]; then ws_path="${VLESS_PATH%/}/ws"; else ws_path="$VLESS_PATH"; fi
+        fi
+      fi
+      if [[ -z "$ws_port" && -n "$ws_path" && -n "$route_ws_port" ]]; then ws_port="$route_ws_port"; fi
+      if [[ -z "$grpc_service" && "$route_installed" == *"grpc"* ]]; then grpc_service="$route_grpc_service"; fi
+      if [[ -z "$grpc_port" && -n "$grpc_service" && -n "$route_grpc_port" ]]; then grpc_port="$route_grpc_port"; fi
+      if [[ -z "$xhttp_path" && "$route_installed" == *"xhttp"* ]]; then
+        xhttp_path="${route_xhttp_path:-${VLESS_PATH:-}}"
+      fi
+      if [[ -z "$xhttp_port" && -n "$xhttp_path" && -n "$route_xhttp_port" ]]; then xhttp_port="$route_xhttp_port"; fi
+      if [[ -z "$xhttp_mode" && -n "$xhttp_path" && -n "$route_xhttp_mode" ]]; then xhttp_mode="$route_xhttp_mode"; fi
+      info "Автоконфигурация протоколов из ${route_state_file}: ${route_installed:-нет}"
+    elif [[ "$route_external" != "1" ]]; then
+      warn "Файл ${route_state_file} не в режиме --external-tls; автонастройка WebSocket/gRPC/XHTTP пропущена."
+    fi
   fi
 
   ask "Домен (публичный, например route-01.example.com)" "${domain:-route-01.example.com}" domain
@@ -529,27 +580,42 @@ main() {
       inner_sub_port=""
     fi
 
-    ask "WebSocket path для внутреннего Xray (Enter — не проксировать)" "$ws_path" ws_path
+    if [[ "$route_state_loaded" != "1" ]]; then
+      ask "WebSocket path для внутреннего Xray (Enter — не проксировать)" "$ws_path" ws_path
+      if [[ -n "$ws_path" ]]; then
+        valid_http_path "$ws_path" || die "Некорректный --ws-path: ${ws_path} (должен начинаться с /)"
+        ask "Внутренний порт WebSocket Xray" "${ws_port:-8451}" ws_port
+      fi
+      ask "gRPC serviceName для внутреннего Xray (Enter — не проксировать)" "$grpc_service" grpc_service
+      if [[ -n "$grpc_service" ]]; then
+        valid_grpc_service "$grpc_service" || die "Некорректный --grpc-service: ${grpc_service}"
+        ask "Внутренний порт gRPC Xray" "${grpc_port:-8452}" grpc_port
+      fi
+      ask "XHTTP path для внутреннего Xray (Enter — не проксировать)" "$xhttp_path" xhttp_path
+      if [[ -n "$xhttp_path" ]]; then
+        valid_http_path "$xhttp_path" || die "Некорректный --xhttp-path: ${xhttp_path} (должен начинаться с /)"
+        ask "Внутренний порт XHTTP Xray" "${xhttp_port:-8448}" xhttp_port
+        ask "XHTTP mode (auto/packet-up/stream-up)" "${xhttp_mode:-auto}" xhttp_mode
+      fi
+    fi
     if [[ -n "$ws_path" ]]; then
       valid_http_path "$ws_path" || die "Некорректный --ws-path: ${ws_path} (должен начинаться с /)"
-      ask "Внутренний порт WebSocket Xray" "${ws_port:-8451}" ws_port
+      [[ -n "$ws_port" ]] || ws_port=8451
       valid_port "$ws_port" || die "Некорректный --ws-port: ${ws_port}"
       ws_port=$((10#$ws_port))
     fi
-    ask "gRPC serviceName для внутреннего Xray (Enter — не проксировать)" "$grpc_service" grpc_service
     if [[ -n "$grpc_service" ]]; then
       valid_grpc_service "$grpc_service" || die "Некорректный --grpc-service: ${grpc_service}"
-      ask "Внутренний порт gRPC Xray" "${grpc_port:-8452}" grpc_port
+      [[ -n "$grpc_port" ]] || grpc_port=8452
       valid_port "$grpc_port" || die "Некорректный --grpc-port: ${grpc_port}"
       grpc_port=$((10#$grpc_port))
     fi
-    ask "XHTTP path для внутреннего Xray (Enter — не проксировать)" "$xhttp_path" xhttp_path
     if [[ -n "$xhttp_path" ]]; then
       valid_http_path "$xhttp_path" || die "Некорректный --xhttp-path: ${xhttp_path} (должен начинаться с /)"
-      ask "Внутренний порт XHTTP Xray" "${xhttp_port:-8448}" xhttp_port
+      [[ -n "$xhttp_port" ]] || xhttp_port=8448
       valid_port "$xhttp_port" || die "Некорректный --xhttp-port: ${xhttp_port}"
       xhttp_port=$((10#$xhttp_port))
-      ask "XHTTP mode (auto/packet-up/stream-up)" "${xhttp_mode:-auto}" xhttp_mode
+      [[ -n "$xhttp_mode" ]] || xhttp_mode=auto
       case "$xhttp_mode" in
         auto|packet-up|stream-up) ;;
         *) die "Некорректный --xhttp-mode: ${xhttp_mode} (доступны auto, packet-up, stream-up)" ;;

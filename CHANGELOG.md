@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.5.4 — 2026-12-23
+
+- `ma-proxy-route-installer.sh` в режиме `--external-tls` теперь сам
+  записывает `nginx-external-tls.env` в state-каталог и клиентский каталог
+  (домен, список входных протоколов, WS/XHTTP пути и порты,
+  gRPC serviceName/порт, XHTTP mode, PUBLIC_PORT).
+- `ma-proxy-nginx-front.sh` получил `--route-state <file>`: читает этот
+  файл и автоматически настраивает WebSocket/gRPC/XHTTP (пути, порты,
+  serviceName, mode), а также подставляет домен. Без файла доступны
+  прежние ручные флаги и интерактивные вопросы. Если state.env или
+  `nginx-external-tls.env` лежит по стандартному пути, он находится
+  автоматически.
+
 ## 1.5.3 — 2026-12-23
 
 - `ma-proxy-route-installer.sh` получил режим `--external-tls` для внешнего
