@@ -669,6 +669,42 @@ nginx-скрипт сам подставит домен, все пути/пор�
 Порты можно изменить через `VISION_PORT`, `REALITY_PORT`, `XHTTP_TLS_PORT`,
 `WS_PORT`, `GRPC_PORT`; `--listen-port` меняет порт Vision.
 
+### Автоматический выбор upstream
+
+Если передан `--upstream-state <state.env>` и **не** передан явный
+`--upstream-protocol`, route-установщик читает `INSTALLED` основного
+сервера и сам выбирает установленный протокол в порядке приоритета:
+
+```text
+vision → reality → ws → grpc → xhttp
+```
+
+Из state автоматически берутся все параметры выбранного outbound:
+`DOMAIN`/`PUBLIC_IP`, соответствующий порт, `VLESS_UUID`,
+`FINGERPRINT`, `VLESS_PATH` (для ws/xhttp), `GRPC_SERVICE`,
+`XHTTP_MODE`, `REALITY_PUBLIC_KEY`, `REALITY_SHORT_ID`, `REALITY_SNI`.
+Явные флаги (`--upstream-host`, `--upstream-port`, `--upstream-uuid` и
+другие) имеют приоритет.
+
+Например:
+
+```bash
+sudo bash ma-proxy-route-installer.sh \
+  --domain route-02.example.com \
+  --upstream-state /root/route-01-state.env
+```
+
+Если на основном сервере установлены только `xhttp` и `ws`, будет выбран
+`ws`; если установлен `vision` — он. Для принудительного автовыбора даже
+при уже существующем `route.env` используйте `--upstream-auto`.
+Явный `--upstream-protocol` всегда отключает автовыбор.
+
+Кроме `--upstream-state`, скрипт сам ищет state основного сервера в
+типичных местах (`/root/route-01-state.env`, `/root/state.env`,
+`/etc/ma-proxy-installer/state.env`, `/etc/vpn-installer/state.env` и
+других); если найден — путь подставляется как значение по умолчанию, а в
+неинтерактивном режиме используется автоматически.
+
 Что настраивается:
 
 - Xray inbound-ы выбранных протоколов; для каждого генерируются ссылка,

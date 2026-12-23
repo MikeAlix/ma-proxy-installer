@@ -27,7 +27,7 @@
 set -Eeuo pipefail
 umask 077
 
-ROUTE_VERSION="1.5.1"
+ROUTE_VERSION="1.5.2"
 
 # ------------------------------ вывод ----------------------------------------
 if [[ -t 1 ]]; then
@@ -106,6 +106,8 @@ BIND_HOST="0.0.0.0"
 
 # Параметры upstream (сохраняются в route.env).
 UPSTREAM_PROTOCOL="vision"
+UPSTREAM_PROTOCOL_EXPLICIT=0
+UPSTREAM_AUTO=0
 UPSTREAM_HOST=""
 UPSTREAM_PORT=""
 UPSTREAM_UUID=""
@@ -134,6 +136,7 @@ UPSTREAM_XHTTP_MODE_ARG=""
 UPSTREAM_SERVICE_NAME_ARG=""
 UPSTREAM_HOST_HEADER_ARG=""
 UPSTREAM_SPIDER_X_ARG=""
+UPS_INSTALLED=""
 
 # ------------------------------ порты -----------------------------------------
 PORT_VARS=(VISION_PORT REALITY_PORT XHTTP_TLS_PORT WS_PORT GRPC_PORT NGINX_HTTP_PORT)
@@ -1348,7 +1351,7 @@ route_read_upstream_state() {
   mapfile -t vals < <(
     unset DOMAIN PUBLIC_IP VISION_PORT REALITY_PORT XHTTP_TLS_PORT WS_PORT GRPC_PORT \
       FINGERPRINT VLESS_UUID VLESS_PATH GRPC_SERVICE XHTTP_MODE \
-      REALITY_PUBLIC_KEY REALITY_SHORT_ID REALITY_SNI
+      REALITY_PUBLIC_KEY REALITY_SHORT_ID REALITY_SNI INSTALLED
     set +u
     # shellcheck disable=SC1090
     . "$f" >/dev/null 2>&1 || true
@@ -1356,7 +1359,7 @@ route_read_upstream_state() {
       "${DOMAIN:-}" "${PUBLIC_IP:-}" \
       "${VISION_PORT:-}" "${REALITY_PORT:-}" "${XHTTP_TLS_PORT:-}" "${WS_PORT:-}" "${GRPC_PORT:-}" \
       "${FINGERPRINT:-}" "${VLESS_UUID:-}" "${VLESS_PATH:-}" "${GRPC_SERVICE:-}" "${XHTTP_MODE:-}" \
-      "${REALITY_PUBLIC_KEY:-}" "${REALITY_SHORT_ID:-}" "${REALITY_SNI:-}"
+      "${REALITY_PUBLIC_KEY:-}" "${REALITY_SHORT_ID:-}" "${REALITY_SNI:-}" "${INSTALLED:-}"
   )
   UPS_DOMAIN="${vals[0]:-}"
   UPS_IP="${vals[1]:-}"
@@ -1373,6 +1376,49 @@ route_read_upstream_state() {
   UPS_REALITY_PUBLIC_KEY="${vals[12]:-}"
   UPS_REALITY_SHORT_ID="${vals[13]:-}"
   UPS_REALITY_SNI="${vals[14]:-}"
+  UPS_INSTALLED="${vals[15]:-}"
+}
+
+route_find_upstream_state() {
+  local f candidate
+  local -a candidates=(
+    /root/route-01-state.env
+    /root/main-state.env
+    /root/state.env
+    /root/route-01/state.env
+    /etc/ma-proxy-installer/state.env
+    /etc/vpn-installer/state.env
+    /tmp/route-01-state.env
+  )
+  for candidate in "${candidates[@]}"; do
+    [[ -f "$candidate" ]] || continue
+    [[ "$candidate" != "$STATE_FILE" && "$candidate" != "$ROUTE_STATE" ]] || continue
+    case "$candidate" in "$STATE_DIR"/*) continue ;; esac
+    if grep -q '^VLESS_UUID=' "$candidate" 2>/dev/null; then
+      printf '%s' "$candidate"
+      return 0
+    fi
+  done
+  while IFS= read -r f; do
+    [[ "$f" == "$STATE_DIR"/* || "$f" == "$STATE_FILE" || "$f" == "$ROUTE_STATE" ]] && continue
+    if grep -q '^VLESS_UUID=' "$f" 2>/dev/null && grep -q '^INSTALLED=' "$f" 2>/dev/null; then
+      printf '%s' "$f"
+      return 0
+    fi
+  done < <(find /root /etc -maxdepth 3 -type f -name 'state.env' 2>/dev/null)
+  return 1
+}
+
+route_auto_select_upstream_protocol() {
+  local installed=" ${UPS_INSTALLED:-} " p
+  local -a preference=(vision reality ws grpc xhttp)
+  for p in "${preference[@]}"; do
+    if [[ "$installed" == *" ${p} "* ]]; then
+      printf '%s' "$p"
+      return 0
+    fi
+  done
+  return 1
 }
 
 ensure_route_secrets() {
@@ -1399,7 +1445,10 @@ ma-proxy-route-installer.sh — автономный установщик вхо
   --listen-port <n>         Порт входа Vision (по умолчанию 443; остальные порты
                             задаются REALITY_PORT/XHTTP_TLS_PORT/WS_PORT/GRPC_PORT)
   --reality-sni <host>      SNI/dest для REALITY (по умолчанию www.microsoft.com)
-  --upstream-protocol <p>   Тип upstream: vision (по умолчанию), reality, xhttp, ws, grpc
+  --upstream-protocol <p>   Тип upstream: vision (без state по умолчанию), reality, xhttp, ws, grpc
+  --upstream-auto           Автоматически выбрать первый установленный на основном
+                            сервере upstream-протокол из state.env (порядок:
+                            vision, reality, ws, grpc, xhttp)
   --upstream-host <h>       Адрес зарубежного основного сервера
   --upstream-port <n>       Порт upstream (по умолчанию: vision 8445, reality 8446,
                             xhttp 8448, ws 8451, grpc 8452)
@@ -1482,8 +1531,9 @@ parse_route_args() {
       --upstream-fp=*)     UPSTREAM_FP_ARG="${1#*=}"; shift ;;
       --upstream-state)    [[ $# -ge 2 ]] || die "--upstream-state требует значение"; UPSTREAM_STATE_ARG="$2"; shift 2 ;;
       --upstream-state=*)  UPSTREAM_STATE_ARG="${1#*=}"; shift ;;
-      --upstream-protocol) [[ $# -ge 2 ]] || die "--upstream-protocol требует значение"; UPSTREAM_PROTOCOL_ARG="$2"; shift 2 ;;
-      --upstream-protocol=*) UPSTREAM_PROTOCOL_ARG="${1#*=}"; shift ;;
+      --upstream-protocol) [[ $# -ge 2 ]] || die "--upstream-protocol требует значение"; UPSTREAM_PROTOCOL_ARG="$2"; UPSTREAM_PROTOCOL_EXPLICIT=1; shift 2 ;;
+      --upstream-protocol=*) UPSTREAM_PROTOCOL_ARG="${1#*=}"; UPSTREAM_PROTOCOL_EXPLICIT=1; shift ;;
+      --upstream-auto)   UPSTREAM_AUTO=1; shift ;;
       --upstream-public-key) [[ $# -ge 2 ]] || die "--upstream-public-key требует значение"; UPSTREAM_PUBLIC_KEY_ARG="$2"; shift 2 ;;
       --upstream-public-key=*) UPSTREAM_PUBLIC_KEY_ARG="${1#*=}"; shift ;;
       --upstream-short-id) [[ $# -ge 2 ]] || die "--upstream-short-id требует значение"; UPSTREAM_SHORT_ID_ARG="$2"; shift 2 ;;
@@ -1668,6 +1718,8 @@ route_derive_client_paths() {
 }
 
 route_load_config() {
+  local had_route_state=0
+  if [[ -f "$ROUTE_STATE" ]]; then had_route_state=1; fi
   load_state
   route_load_route_state
   if [[ -n "$EXTERNAL_TLS_ARG" ]]; then EXTERNAL_TLS="$EXTERNAL_TLS_ARG"; fi
@@ -1678,13 +1730,38 @@ route_load_config() {
   if [[ -t 0 && -t 1 && "${ASSUME_YES:-0}" != "1" && "${APPLY_ONLY:-0}" != "1" ]]; then
     interactive=1
   fi
+  local detected_upstream_state=""
+  detected_upstream_state=$(route_find_upstream_state || true)
+  if [[ -z "$UPSTREAM_STATE_ARG" && "$interactive" != "1" && -n "$detected_upstream_state" ]]; then
+    UPSTREAM_STATE_ARG="$detected_upstream_state"
+    info "Найден state.env основного сервера: ${UPSTREAM_STATE_ARG}"
+  fi
   if [[ "$interactive" == "1" ]]; then
     if [[ -z "$UPSTREAM_STATE_ARG" ]]; then
-      route_ask "Путь к state.env основного сервера (Enter — ввести параметры вручную)" "" UPSTREAM_STATE_ARG
+      route_ask "Путь к state.env основного сервера (Enter — ввести параметры вручную)" "${detected_upstream_state}" UPSTREAM_STATE_ARG
     fi
-    if [[ -z "$UPSTREAM_PROTOCOL_ARG" ]]; then
-      route_ask "Протокол upstream (vision, reality, xhttp, ws, grpc)" "$UPSTREAM_PROTOCOL" UPSTREAM_PROTOCOL_ARG
+  fi
+  if [[ -n "$UPSTREAM_STATE_ARG" ]]; then
+    route_read_upstream_state "$UPSTREAM_STATE_ARG"
+  fi
+  local auto_upstream=0
+  if [[ "$UPSTREAM_AUTO" == "1" ]]; then
+    auto_upstream=1
+  elif [[ "$UPSTREAM_PROTOCOL_EXPLICIT" != "1" && "$had_route_state" != "1" ]]; then
+    auto_upstream=1
+  fi
+  if [[ "$auto_upstream" == "1" && "$UPSTREAM_PROTOCOL_EXPLICIT" != "1" && -n "$UPSTREAM_STATE_ARG" ]]; then
+    local auto_proto=""
+    auto_proto=$(route_auto_select_upstream_protocol || true)
+    if [[ -n "$auto_proto" ]]; then
+      if [[ "$UPSTREAM_PROTOCOL" != "$auto_proto" ]]; then
+        info "Upstream протокол автоматически выбран из state.env: ${auto_proto} (установлены: ${UPS_INSTALLED:-—})"
+      fi
+      UPSTREAM_PROTOCOL="$auto_proto"
     fi
+  fi
+  if [[ "$interactive" == "1" && -z "$UPSTREAM_PROTOCOL_ARG" ]]; then
+    route_ask "Протокол upstream (vision, reality, xhttp, ws, grpc)" "$UPSTREAM_PROTOCOL" UPSTREAM_PROTOCOL_ARG
   fi
 
   local saved_proto="$UPSTREAM_PROTOCOL"

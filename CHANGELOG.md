@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.5.5 — 2026-12-23
+
+- `ma-proxy-route-installer.sh`: автоматический выбор upstream-протокола
+  из `state.env` основного сервера. Читается `INSTALLED`; при отсутствии
+  явного `--upstream-protocol` выбирается первый установленный протокол
+  в порядке `vision → reality → ws → grpc → xhttp`. Все параметры
+  выбранного outbound (`DOMAIN`, порт, UUID, fingerprint, path,
+  `GRPC_SERVICE`, XHTTP mode, Reality pbk/sid/SNI) заполняются из state.
+- Добавлен `--upstream-auto` (принудительный автовыбор даже при наличии
+  сохранённого `route.env`), а также автоматический поиск `state.env`
+  основного сервера в типичных путях; найденный путь подставляется как
+  значение по умолчанию/используется в неинтерактивном режиме.
+- Явный `--upstream-protocol` и явные upstream-флаги по-прежнему имеют
+  приоритет.
+
 ## 1.5.4 — 2026-12-23
 
 - `ma-proxy-route-installer.sh` в режиме `--external-tls` теперь сам
