@@ -215,7 +215,7 @@ valid_domain() {
 
 valid_port() {
   local p="$1"
-  [[ "$p" =~ ^[0-9]+$ ]] && (( 10#$p >= 1 && 10#$p <= 65535 ))
+  [[ "$p" =~ ^[0-9]{1,5}$ ]] && (( 10#$p >= 1 && 10#$p <= 65535 ))
 }
 
 valid_http_path() {
@@ -406,10 +406,11 @@ parse_ports_csv() {
   local -a result=()
   local -A seen=()
   local -a items=()
+  [[ -n "$csv" && "$csv" != *, && "$csv" != *$'\n'* && "$csv" != *$'\r'* ]] || die "Некорректный список TCP-портов."
   IFS=',' read -r -a items <<< "$csv"
   for p in "${items[@]}"; do
+    [[ ! "$p" =~ [0-9][[:space:]]+[0-9] ]] || die "Разделяйте TCP-порты запятыми."
     p="${p//[[:space:]]/}"
-    [[ -n "$p" ]] || continue
     valid_port "$p" || die "Некорректный TCP-порт: ${p}"
     p=$((10#$p))
     if [[ "$p" == "80" || "$p" == "443" ]]; then

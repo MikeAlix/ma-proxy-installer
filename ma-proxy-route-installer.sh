@@ -450,7 +450,7 @@ wait_service_active() {
 
 tcp_port_listening() {
   local port="$1"
-  ss -lntH 2>/dev/null | awk -v p="$port" '{ n=split($4,a,":"); if (a[n]==p) {found=1; exit} } END { exit(found ? 0 : 1) }'
+  ss -lntH 2>/dev/null | awk -v p="$port" '{ n=split($4,a,":"); if (a[n]==p) found=1 } END { exit(found ? 0 : 1) }'
 }
 
 backup_file() {
@@ -1551,17 +1551,17 @@ validate_route_args() {
     done
   fi
   if [[ -n "$LISTEN_PORT_ARG" ]]; then
-    [[ "$LISTEN_PORT_ARG" =~ ^[0-9]+$ ]] || die "Некорректный --listen-port: $LISTEN_PORT_ARG"
+    [[ "$LISTEN_PORT_ARG" =~ ^[0-9]{1,5}$ ]] || die "Некорректный --listen-port: $LISTEN_PORT_ARG"
     (( 10#$LISTEN_PORT_ARG >= 1 && 10#$LISTEN_PORT_ARG <= 65535 )) || die "Порт --listen-port вне диапазона 1..65535"
     LISTEN_PORT_ARG=$((10#$LISTEN_PORT_ARG))
     PORT_ENV_OVERRIDES[VISION_PORT]="$LISTEN_PORT_ARG"
   fi
   if [[ -n "$UPSTREAM_PORT_ARG" ]]; then
-    [[ "$UPSTREAM_PORT_ARG" =~ ^[0-9]+$ ]] || die "Некорректный --upstream-port: $UPSTREAM_PORT_ARG"
+    [[ "$UPSTREAM_PORT_ARG" =~ ^[0-9]{1,5}$ ]] || die "Некорректный --upstream-port: $UPSTREAM_PORT_ARG"
     (( 10#$UPSTREAM_PORT_ARG >= 1 && 10#$UPSTREAM_PORT_ARG <= 65535 )) || die "Порт --upstream-port вне диапазона 1..65535"
     UPSTREAM_PORT_ARG=$((10#$UPSTREAM_PORT_ARG))
   fi
-  [[ "$PUBLIC_PORT" =~ ^[0-9]+$ ]] || die "Некорректный --public-port: $PUBLIC_PORT"
+  [[ "$PUBLIC_PORT" =~ ^[0-9]{1,5}$ ]] || die "Некорректный --public-port: $PUBLIC_PORT"
   (( 10#$PUBLIC_PORT >= 1 && 10#$PUBLIC_PORT <= 65535 )) || die "Порт --public-port вне диапазона 1..65535"
   PUBLIC_PORT=$((10#$PUBLIC_PORT))
 }
@@ -1911,7 +1911,7 @@ route_load_config() {
     die "Укажите --upstream-host или --upstream-state основного сервера"
   fi
   [[ -n "$UPSTREAM_PORT" ]] || UPSTREAM_PORT="$(upstream_default_port "$UPSTREAM_PROTOCOL")"
-  [[ "$UPSTREAM_PORT" =~ ^[0-9]+$ ]] || die "Некорректный --upstream-port: $UPSTREAM_PORT"
+  [[ "$UPSTREAM_PORT" =~ ^[0-9]{1,5}$ ]] || die "Некорректный --upstream-port: $UPSTREAM_PORT"
   (( 10#$UPSTREAM_PORT >= 1 && 10#$UPSTREAM_PORT <= 65535 )) || die "Порт --upstream-port вне диапазона 1..65535"
   UPSTREAM_PORT=$((10#$UPSTREAM_PORT))
   if [[ -z "$UPSTREAM_SNI" ]]; then
@@ -1967,7 +1967,7 @@ route_normalize_validate_ports() {
   local -A seen=()
   for pv in "${PORT_VARS[@]}"; do
     val="${!pv}"
-    [[ "$val" =~ ^[0-9]+$ ]] || die "Некорректный порт ${pv}=${val}"
+    [[ "$val" =~ ^[0-9]{1,5}$ ]] || die "Некорректный порт ${pv}=${val}"
     (( 10#$val >= 1 && 10#$val <= 65535 )) || die "Порт ${pv}=${val} вне диапазона 1..65535"
     printf -v "$pv" '%d' "$((10#$val))"
   done
@@ -2586,7 +2586,7 @@ validate_subscription_port_for_route_preflight() {
 validate_subscription_port() {
   local port="$1" label pv port_val p
   local -A reserved=()
-  if [[ ! "$port" =~ ^[0-9]+$ ]] || (( 10#$port < 1 || 10#$port > 65535 )); then
+  if [[ ! "$port" =~ ^[0-9]{1,5}$ ]] || (( 10#$port < 1 || 10#$port > 65535 )); then
     die "Некорректный порт подписки: ${port}"
   fi
   SUB_PORT=$((10#$port))

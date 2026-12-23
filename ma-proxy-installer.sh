@@ -541,12 +541,12 @@ wait_service_active() {
 
 tcp_port_listening() {
   local port="$1"
-  ss -lntH 2>/dev/null | awk -v p="$port" '{ n=split($4,a,":"); if (a[n]==p) {found=1; exit} } END { exit(found ? 0 : 1) }'
+  ss -lntH 2>/dev/null | awk -v p="$port" '{ n=split($4,a,":"); if (a[n]==p) found=1 } END { exit(found ? 0 : 1) }'
 }
 
 udp_port_listening() {
   local port="$1"
-  ss -lnuH 2>/dev/null | awk -v p="$port" '{ n=split($4,a,":"); if (a[n]==p) {found=1; exit} } END { exit(found ? 0 : 1) }'
+  ss -lnuH 2>/dev/null | awk -v p="$port" '{ n=split($4,a,":"); if (a[n]==p) found=1 } END { exit(found ? 0 : 1) }'
 }
 
 wait_port_listening() {
@@ -806,7 +806,7 @@ normalize_validate_ports() {
 
   for pv in "${PORT_VARS[@]}"; do
     val="${!pv}"
-    [[ "$val" =~ ^[0-9]+$ ]] || die "Некорректный порт ${pv}=${val} (ожидается число)"
+    [[ "$val" =~ ^[0-9]{1,5}$ ]] || die "Некорректный порт ${pv}=${val} (ожидается число)"
     (( 10#$val >= 1 && 10#$val <= 65535 )) || die "Порт ${pv}=${val} вне диапазона 1..65535"
     printf -v "$pv" '%d' "$((10#$val))"
   done
@@ -2202,7 +2202,7 @@ subscription_port_owner() {
 validate_subscription_port() {
   local port="$1" sp label proto pv port_val
   local -A reserved=()
-  if [[ ! "$port" =~ ^[0-9]+$ ]] || (( 10#$port < 1 || 10#$port > 65535 )); then
+  if [[ ! "$port" =~ ^[0-9]{1,5}$ ]] || (( 10#$port < 1 || 10#$port > 65535 )); then
     die "Некорректный порт подписки: ${port}"
   fi
   SUB_PORT=$((10#$port))
